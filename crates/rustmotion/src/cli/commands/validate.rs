@@ -1,5 +1,7 @@
 use rustmotion::error::{Result, RustmotionError};
 use rustmotion::schema::ResolvedScenario;
+use rustmotion_core::atomic_file::write_atomic;
+use rustmotion_core::expand::{find_source_directive, SourceDirective};
 use std::path::{Path, PathBuf};
 
 use super::audio_report::analyze_scenario_audio_levels;
@@ -107,22 +109,31 @@ pub(crate) fn refuse_fix(input: &Path, raw_source: &str) -> Option<FixRefusal> {
         Ok(v) => v,
         Err(_) => return Some(FixRefusal::Templated),
     };
-    if source.get("config").is_some() || raw_source.contains("$") {
+    if source.get("config").is_some() || any_text(&source, &|text| text.contains('$')) {
         return Some(FixRefusal::Templated);
     }
-    if raw_source.contains("\"include\"") {
-        return Some(FixRefusal::UsesInclude);
+    match find_source_directive(&source) {
+        Some(SourceDirective::Include) => return Some(FixRefusal::UsesInclude),
+        Some(SourceDirective::Components | SourceDirective::ForEach | SourceDirective::Use) => {
+            return Some(FixRefusal::UsesTemplateDirectives)
+        }
+        None => {}
     }
-    if source.get("components").is_some()
-        || raw_source.contains("\"for-each\"")
-        || raw_source.contains("\"use\"")
-    {
-        return Some(FixRefusal::UsesTemplateDirectives);
-    }
-    if rustmotion::loader::source_uses_expression(raw_source) {
+    if any_text(&source, &|text| text.starts_with('=')) {
         return Some(FixRefusal::UsesExpression);
     }
     None
+}
+
+fn any_text(value: &serde_json::Value, matches: &impl Fn(&str) -> bool) -> bool {
+    match value {
+        serde_json::Value::String(text) => matches(text),
+        serde_json::Value::Array(items) => items.iter().any(|item| any_text(item, matches)),
+        serde_json::Value::Object(map) => map
+            .iter()
+            .any(|(key, item)| matches(key) || any_text(item, matches)),
+        _ => false,
+    }
 }
 
 pub(crate) fn fixable_source(raw_source: &str) -> Result<serde_json::Value> {
@@ -170,7 +181,7 @@ pub fn cmd_validate(
         if applied_fixes > 0 {
             let pretty = serde_json::to_string_pretty(&json_value)
                 .map_err(|e| RustmotionError::Generic(format!("serialize fixes: {}", e)))?;
-            std::fs::write(input, pretty).map_err(|e| RustmotionError::FileRead {
+            write_atomic(input, pretty.as_bytes()).map_err(|e| RustmotionError::FileRead {
                 path: input.display().to_string(),
                 source: e,
             })?;
@@ -670,6 +681,44 @@ mod tests {
                 assert!(msg.contains("scenes/hero.json"), "{msg}");
                 assert!(msg.contains("by hand") || msg.contains("directly"), "{msg}");
             }
+        }
+    }
+
+    mod escaped_sources {
+        use super::super::{refuse_fix, FixRefusal};
+        use std::path::Path;
+
+        fn refusal(source: &str) -> Option<FixRefusal> {
+            refuse_fix(Path::new("scenario.json"), source)
+        }
+
+        #[test]
+        fn an_escaped_directive_key_is_still_refused() {
+            assert!(matches!(
+                refusal(r#"{"scenes":[{"children":[{"for\u002deach":[1],"template":{}}]}]}"#),
+                Some(FixRefusal::UsesTemplateDirectives)
+            ));
+            assert!(matches!(
+                refusal(r#"{"scenes":[{"\u0069nclude":"part.json"}]}"#),
+                Some(FixRefusal::UsesInclude)
+            ));
+        }
+
+        #[test]
+        fn an_escaped_variable_or_expression_is_still_refused() {
+            assert!(matches!(
+                refusal(r#"{"scenes":[{"duration":"\u0024length"}]}"#),
+                Some(FixRefusal::Templated)
+            ));
+            assert!(matches!(
+                refusal(r#"{"scenes":[{"duration":"\u003d 1 + 1"}]}"#),
+                Some(FixRefusal::UsesExpression)
+            ));
+        }
+
+        #[test]
+        fn directive_names_inside_text_do_not_block_the_fixer() {
+            assert!(refusal(r#"{"scenes":[{"content":"use include for-each"}]}"#).is_none());
         }
     }
 

@@ -1,3 +1,4 @@
+pub mod atomic_file;
 pub mod audio;
 pub mod error;
 #[macro_use]
