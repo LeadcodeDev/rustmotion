@@ -184,19 +184,16 @@ fn fetch_and_resolve(
     let mut json_value: serde_json::Value =
         serde_json::from_str(&json_str).map_err(RustmotionError::from)?;
 
-    crate::variables::apply_variables(
+    let base_dir = match &child_source {
+        IncludeSource::File(path) => path.parent(),
+        IncludeSource::Inline => None,
+    };
+    crate::loader::resolve_document(
         &mut json_value,
         directive.config.as_ref(),
         &directive.include,
+        base_dir,
     )?;
-
-    if let IncludeSource::File(ref p) = child_source {
-        if let Some(dir) = p.parent() {
-            crate::assets::rebase_relative_paths(&mut json_value, dir);
-        }
-    }
-    crate::expand::expand_directives(&mut json_value, &directive.include)?;
-    crate::loader::fold_static_expressions(&mut json_value, &directive.include)?;
 
     let child_scenario: Scenario =
         serde_json::from_value(json_value).map_err(RustmotionError::from)?;

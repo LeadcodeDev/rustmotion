@@ -1,7 +1,7 @@
 use crate::error::{Result, RustmotionError};
 use crate::schema::{ResolvedScenario, Scenario};
 use crate::{expand, include, variables};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub fn resolve_includes_and_synthesize_audio(
     scenario: Scenario,
@@ -25,6 +25,38 @@ pub fn resolve_includes_and_synthesize_audio(
     Ok(resolved)
 }
 
+pub fn resolve_document(
+    document: &mut serde_json::Value,
+    overrides: Option<&std::collections::HashMap<String, serde_json::Value>>,
+    label: &str,
+    base_dir: Option<&Path>,
+) -> Result<()> {
+    variables::apply_variables(document, overrides, label)?;
+    expand::expand_directives(document, label)?;
+    fold_static_expressions(document, label)?;
+    if let Some(dir) = base_dir {
+        crate::assets::rebase_relative_paths(document, dir);
+    }
+    Ok(())
+}
+
+pub fn load_scenario_document_at(
+    mut document: serde_json::Value,
+    path: &Path,
+) -> Result<ResolvedScenario> {
+    resolve_document(
+        &mut document,
+        None,
+        &path.display().to_string(),
+        path.parent(),
+    )?;
+    let scenario: Scenario = serde_json::from_value(document).map_err(RustmotionError::from)?;
+    resolve_includes_and_synthesize_audio(
+        scenario,
+        &include::IncludeSource::File(path.to_path_buf()),
+    )
+}
+
 pub fn load_scenario(input: &PathBuf) -> Result<ResolvedScenario> {
     load_scenario_with_vars(input, None)
 }
@@ -41,20 +73,13 @@ pub fn load_scenario_with_vars(
         serde_json::from_str(&json_str).map_err(RustmotionError::from)?;
 
     let label = input.display().to_string();
-    variables::apply_variables(&mut json_value, overrides, &label)?;
-    expand::expand_directives(&mut json_value, &label)?;
-    fold_static_expressions(&mut json_value, &label)?;
-    if let Some(dir) = input.parent() {
-        {
-            crate::assets::rebase_relative_paths(&mut json_value, dir);
-        }
-    }
+    resolve_document(&mut json_value, overrides, &label, input.parent())?;
 
     let scenario: Scenario = serde_json::from_value(json_value).map_err(RustmotionError::from)?;
     resolve_includes_and_synthesize_audio(scenario, &include::IncludeSource::File(input.clone()))
 }
 
-pub(crate) fn fold_static_expressions(value: &mut serde_json::Value, label: &str) -> Result<()> {
+fn fold_static_expressions(value: &mut serde_json::Value, label: &str) -> Result<()> {
     let scope = LoadScope::from_document(value);
     let unfoldable_vars = collect_unfoldable_var_names(value, &scope);
     fold_value(value, &scope, &unfoldable_vars, label)
@@ -222,9 +247,7 @@ pub fn load_scenario_from_source_with_vars(
         (None, Some(json_str)) => {
             let mut json_value: serde_json::Value =
                 serde_json::from_str(json_str).map_err(RustmotionError::from)?;
-            variables::apply_variables(&mut json_value, overrides, "<inline>")?;
-            expand::expand_directives(&mut json_value, "<inline>")?;
-            fold_static_expressions(&mut json_value, "<inline>")?;
+            resolve_document(&mut json_value, overrides, "<inline>", None)?;
             let scenario: Scenario =
                 serde_json::from_value(json_value).map_err(RustmotionError::from)?;
             resolve_includes_and_synthesize_audio(scenario, &include::IncludeSource::Inline)
@@ -259,12 +282,7 @@ pub fn load_scenario_from_html_with_vars(
         }
     }
     let label = input.display().to_string();
-    variables::apply_variables(&mut value, overrides, &label)?;
-    expand::expand_directives(&mut value, &label)?;
-    fold_static_expressions(&mut value, &label)?;
-    if let Some(dir) = input.parent() {
-        crate::assets::rebase_relative_paths(&mut value, dir);
-    }
+    resolve_document(&mut value, overrides, &label, input.parent())?;
     let scenario: Scenario = serde_json::from_value(value).map_err(RustmotionError::from)?;
     resolve_includes_and_synthesize_audio(scenario, &include::IncludeSource::File(input.clone()))
 }
