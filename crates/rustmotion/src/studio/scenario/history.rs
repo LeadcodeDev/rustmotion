@@ -107,22 +107,19 @@ fn step(shared: &Shared, slot: &SharedHistory, is_undo: bool) {
             let Some(target) = target else {
                 return Ok(false);
             };
-            match std::fs::write(&path, &target) {
-                Ok(()) => {
-                    super::optimistic::note_self_write(
-                        &super::optimistic::self_write_slot(),
-                        &path,
-                        &target,
-                    );
-                    Ok(true)
-                }
+            match super::optimistic::write_noting_self(
+                &super::optimistic::self_write_slot(),
+                &path,
+                &target,
+            ) {
+                Ok(()) => Ok(true),
                 Err(e) => {
                     if is_undo {
                         let _ = st.history.redo(target);
                     } else {
                         let _ = st.history.undo(target);
                     }
-                    Err(format!("write: {e}"))
+                    Err(e)
                 }
             }
         })()

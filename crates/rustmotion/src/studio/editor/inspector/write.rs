@@ -4,8 +4,8 @@ use gpui_kit::{Context, Window};
 
 use crate::studio::editor::properties::PropKind;
 use crate::studio::scenario::{
-    apply_optimistic, history_slot, note_self_write, pending_write_slot, queue_mutation,
-    resolve_flush, self_write_slot, set_saving, take_pending, Mutation,
+    apply_or_report, history_slot, pending_write_slot, queue_mutation, resolve_flush_at,
+    self_write_slot, set_saving, take_pending, write_noting_self, Mutation,
 };
 
 use super::InspectorPanel;
@@ -103,8 +103,9 @@ impl InspectorPanel {
             prop: prop.to_string(),
             value: serde_json::Value::String(value.to_string()),
         };
-        self.optimistic(&mutation, cx);
-        self.schedule_write(mutation, window, cx);
+        if self.optimistic(&mutation, cx) {
+            self.schedule_write(mutation, window, cx);
+        }
     }
 
     pub(super) fn write_style_removal(
@@ -121,8 +122,9 @@ impl InspectorPanel {
             prop: prop.to_string(),
             value: serde_json::Value::Null,
         };
-        self.optimistic(&mutation, cx);
-        self.schedule_write(mutation, window, cx);
+        if self.optimistic(&mutation, cx) {
+            self.schedule_write(mutation, window, cx);
+        }
     }
 
     pub(super) fn write_root_field(
@@ -140,8 +142,9 @@ impl InspectorPanel {
             field: field.to_string(),
             value,
         };
-        self.optimistic(&mutation, cx);
-        self.schedule_write(mutation, window, cx);
+        if self.optimistic(&mutation, cx) {
+            self.schedule_write(mutation, window, cx);
+        }
     }
 
     pub(super) fn write_content(
@@ -181,13 +184,15 @@ impl InspectorPanel {
         self.write_root_field(root, next, window, cx);
     }
 
-    fn optimistic(&mut self, mutation: &Mutation, cx: &mut Context<Self>) {
-        if apply_optimistic(&self.shared, mutation).is_ok() {
-            self.editor.update(cx, |state, cx| {
+    fn optimistic(&mut self, mutation: &Mutation, cx: &mut Context<Self>) -> bool {
+        let applied = apply_or_report(&self.shared, mutation).is_ok();
+        self.editor.update(cx, |state, cx| {
+            if applied {
                 state.rev = state.rev.wrapping_add(1);
-                cx.notify();
-            });
-        }
+            }
+            cx.notify();
+        });
+        applied
     }
 
     fn schedule_write(&mut self, mutation: Mutation, _window: &mut Window, cx: &mut Context<Self>) {
@@ -216,8 +221,10 @@ impl InspectorPanel {
             let is_html = rustmotion::loader::is_html_path(&path);
             let read = std::fs::read_to_string(&path).map_err(|e| format!("read: {e}"));
             let result: Result<bool, String> = match &read {
-                Ok(content) => match resolve_flush(content, is_html, &mutations) {
-                    Ok(Some(new_content)) => write_and_note(&path, &new_content).map(|()| true),
+                Ok(content) => match resolve_flush_at(&path, content, is_html, &mutations) {
+                    Ok(Some(new_content)) => {
+                        write_noting_self(&self_write_slot(), &path, &new_content).map(|()| true)
+                    }
                     Ok(None) => Ok(false),
                     Err(e) => Err(e),
                 },
@@ -239,12 +246,6 @@ impl InspectorPanel {
             let _ = this.update(cx, |_, cx| cx.notify());
         }));
     }
-}
-
-fn write_and_note(path: &std::path::Path, content: &str) -> Result<(), String> {
-    std::fs::write(path, content).map_err(|e| format!("write: {e}"))?;
-    note_self_write(&self_write_slot(), path, content);
-    Ok(())
 }
 
 #[cfg(test)]

@@ -124,7 +124,7 @@ fn new_scenario(state: &Entity<StudioState>, cx: &mut App) {
         library.workspace.clone()
     };
     let path = deduped_untitled_path(&workspace);
-    if std::fs::write(&path, NEW_SCENARIO_TEMPLATE).is_ok() {
+    if rustmotion_core::atomic_file::write_atomic(&path, NEW_SCENARIO_TEMPLATE.as_bytes()).is_ok() {
         open_scenario(state, path, cx);
     }
 }

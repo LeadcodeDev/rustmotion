@@ -17,7 +17,25 @@ const TOPBAR_HEIGHT: gpui_kit::Pixels = px(40.);
 const PANEL_WIDTH: gpui_kit::Pixels = px(280.);
 
 fn write_file(path: &std::path::Path, content: &str) -> Result<(), String> {
-    std::fs::write(path, content).map_err(|e| format!("write: {e}"))
+    rustmotion_core::atomic_file::write_atomic(path, content.as_bytes())
+        .map_err(|e| format!("write: {e}"))
+}
+
+fn read_disk_document(path: &std::path::Path) -> Result<(String, serde_json::Value), String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("read: {e}"))?;
+    let document = serde_json::from_str(&text).map_err(|e| format!("parse: {e}"))?;
+    Ok((text, document))
+}
+
+fn rewrite_disk_document(
+    path: &std::path::Path,
+    edit: impl FnOnce(serde_json::Value) -> serde_json::Value,
+) -> Result<(), String> {
+    let (snapshot, document) = read_disk_document(path)?;
+    let text = serde_json::to_string_pretty(&edit(document)).map_err(|e| format!("json: {e}"))?;
+    write_file(path, &text)?;
+    record_edit(&history_slot(), path, snapshot);
+    Ok(())
 }
 
 static IDS_MINTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -39,7 +57,7 @@ pub fn submit_annotation(
     kind: String,
     text: String,
 ) -> Result<(), String> {
-    let (path, raw, view, scene) = {
+    let (path, view, scene) = {
         let m = shared.lock().unwrap_or_else(|e| e.into_inner());
         let (view, scene) = match m.tasks.get(frame as usize) {
             Some(rustmotion::encode::video::FrameTask::Normal {
@@ -49,7 +67,7 @@ pub fn submit_annotation(
             }) => (*view_idx, *scene_idx),
             _ => (0, 0),
         };
-        (m.path.clone(), m.raw.clone(), view, scene)
+        (m.path.clone(), view, scene)
     };
     let ann = serde_json::json!({
         "id": annotation_id(), "note": text, "status": "open", "frame": frame,
@@ -77,16 +95,11 @@ pub fn submit_annotation(
             }
         }
     } else {
-        let updated = append_annotation(raw, ann);
-        let text = serde_json::to_string_pretty(&updated).map_err(|e| format!("json: {e}"))?;
-        let snapshot = std::fs::read_to_string(&path).ok();
-        let write_result = write_file(&path, &text);
+        let write_result =
+            rewrite_disk_document(&path, |document| append_annotation(document, ann));
         let mut m = shared.lock().unwrap_or_else(|e| e.into_inner());
         match write_result {
             Ok(()) => {
-                if let Some(s) = snapshot {
-                    record_edit(&history_slot(), &path, s);
-                }
                 m.write_error = None;
                 Ok(())
             }
@@ -100,9 +113,9 @@ pub fn submit_annotation(
 }
 
 pub fn delete_annotation(shared: &Shared, id: &str) {
-    let (path, raw) = {
+    let path = {
         let m = shared.lock().unwrap_or_else(|e| e.into_inner());
-        (m.path.clone(), m.raw.clone())
+        m.path.clone()
     };
     let Some(path) = path else {
         return;
@@ -123,22 +136,11 @@ pub fn delete_annotation(shared: &Shared, id: &str) {
             }
         }
     } else {
-        let updated = remove_annotation(raw, id);
-        let snapshot = std::fs::read_to_string(&path).ok();
-        let write_result = serde_json::to_string_pretty(&updated)
-            .map_err(|e| format!("json: {e}"))
-            .and_then(|t| write_file(&path, &t));
-        match write_result {
-            Ok(()) => {
-                if let Some(s) = snapshot {
-                    record_edit(&history_slot(), &path, s);
-                }
-            }
-            Err(e) => {
-                let mut m = shared.lock().unwrap_or_else(|e2| e2.into_inner());
-                m.write_error = Some(e);
-                m.generation = m.generation.wrapping_add(1);
-            }
+        let write_result = rewrite_disk_document(&path, |document| remove_annotation(document, id));
+        if let Err(e) = write_result {
+            let mut m = shared.lock().unwrap_or_else(|e2| e2.into_inner());
+            m.write_error = Some(e);
+            m.generation = m.generation.wrapping_add(1);
         }
     }
 }
@@ -502,5 +504,65 @@ mod tests {
         let b = annotation_id();
         assert_ne!(a, b);
         assert!(a.starts_with("an_"));
+    }
+
+    #[test]
+    fn submit_annotation_appends_to_the_file_on_disk_not_to_the_stale_memory_copy() {
+        let path = temp_path("submit_stale", "json");
+        let on_disk = serde_json::json!({
+            "video": { "width": 10, "height": 10, "fps": 10 },
+            "scenes": [ { "duration": 1.0 } ],
+            "meta": "edited elsewhere"
+        });
+        std::fs::write(&path, serde_json::to_string(&on_disk).unwrap()).unwrap();
+        let shared = shared_for_json_source(&path);
+        shared.lock().unwrap().raw = serde_json::json!({ "stale": true });
+
+        submit_annotation(&shared, 0, "/scenes/0".into(), "scene".into(), "n".into()).unwrap();
+
+        let doc: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(doc["meta"], "edited elsewhere");
+        assert!(doc.get("stale").is_none());
+        assert_eq!(doc["annotations"].as_array().unwrap().len(), 1);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn submit_annotation_on_an_unparseable_file_errors_and_writes_nothing() {
+        let path = temp_path("submit_broken", "json");
+        std::fs::write(&path, "{ not json").unwrap();
+        let shared = shared_for_json_source(&path);
+
+        let result = submit_annotation(&shared, 0, "/scenes/0".into(), "scene".into(), "n".into());
+
+        assert!(result.is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ not json");
+        assert!(shared.lock().unwrap().write_error.is_some());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn delete_annotation_works_from_the_file_on_disk_and_refuses_a_broken_one() {
+        let path = temp_path("delete_disk", "json");
+        let on_disk = serde_json::json!({
+            "scenes": [ { "duration": 1.0 } ], "meta": "kept",
+            "annotations": [ { "id": "an_1", "note": "n" } ]
+        });
+        std::fs::write(&path, serde_json::to_string(&on_disk).unwrap()).unwrap();
+        let shared = shared_for_json_source(&path);
+        shared.lock().unwrap().raw = serde_json::json!({ "annotations": [] });
+
+        delete_annotation(&shared, "an_1");
+        let doc: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(doc["meta"], "kept");
+        assert!(doc["annotations"].as_array().unwrap().is_empty());
+
+        std::fs::write(&path, "{ broken").unwrap();
+        delete_annotation(&shared, "an_1");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ broken");
+        assert!(shared.lock().unwrap().write_error.is_some());
+        let _ = std::fs::remove_file(&path);
     }
 }

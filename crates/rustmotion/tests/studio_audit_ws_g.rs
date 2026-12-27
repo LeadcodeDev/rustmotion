@@ -272,3 +272,37 @@ fn audio_fingerprint_ignores_unrelated_edits_and_reacts_to_real_audio_changes() 
         "a total-duration change (silence padding) must also change the fingerprint"
     );
 }
+
+#[test]
+fn a_templated_scenario_is_never_rewritten_by_the_flush_pipeline() {
+    let path = temp_path("templated", "json");
+    let source = r##"{ "video": { "width": 640, "height": 360 },
+        "scenes": [ { "duration": 1.0, "children": [
+            { "for-each": [ { "t": "a" }, { "t": "b" } ],
+              "template": { "type": "text", "content": "$t" } }
+        ] } ] }"##;
+    write(&path, source);
+    let mutation = Mutation::Style {
+        pointer: "/scenes/0/children/1".into(),
+        prop: "font-size".into(),
+        value: serde_json::json!(64),
+    };
+    let err = rustmotion::studio::scenario::resolve_flush_at(&path, source, false, &[mutation])
+        .unwrap_err();
+    assert!(err.contains("for-each"), "{err}");
+    assert_eq!(read(&path), source);
+    let _ = fs::remove_file(&path);
+}
+
+#[test]
+fn an_atomic_self_write_replaces_the_file_and_is_recognised_as_ours() {
+    let path = temp_path("atomic", "json");
+    write(&path, "old");
+    let slot = rustmotion::studio::scenario::self_write_slot();
+    rustmotion::studio::scenario::write_noting_self(&slot, &path, "new").unwrap();
+    assert_eq!(read(&path), "new");
+    assert!(rustmotion::studio::scenario::is_self_write(
+        &slot, &path, "new"
+    ));
+    let _ = fs::remove_file(&path);
+}
