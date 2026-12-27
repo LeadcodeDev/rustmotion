@@ -125,7 +125,8 @@ impl Lottie {
 #[cfg(feature = "lottie-native")]
 mod native {
     use std::hash::Hash;
-    use std::sync::{Arc, OnceLock};
+    use std::mem::ManuallyDrop;
+    use std::sync::{Arc, Mutex, OnceLock};
 
     use dashmap::DashMap;
     use rustmotion_core::engine::renderer::draw_photo;
@@ -169,22 +170,20 @@ mod native {
         NATIVE_LOTTIE_CACHE.get_or_init(|| Arc::new(DashMap::new()))
     }
 
+    static ENGINE_GLOBALS_ARE_NOT_THREAD_SAFE: Mutex<()> = Mutex::new(());
+
+    type NeverTerminatedEngine = ManuallyDrop<thorvg::Thorvg>;
+
     thread_local! {
-        static THORVG_ENGINE: std::cell::RefCell<Option<thorvg::Thorvg>> =
-            const { std::cell::RefCell::new(None) };
+        static THORVG_ENGINE: Option<NeverTerminatedEngine> =
+            thorvg::Thorvg::init(0).ok().map(ManuallyDrop::new);
     }
 
-    fn with_engine<F, R>(f: F) -> R
-    where
-        F: FnOnce(&thorvg::Thorvg) -> R,
-    {
-        THORVG_ENGINE.with(|cell| {
-            let mut guard = cell.borrow_mut();
-            if guard.is_none() {
-                *guard = thorvg::Thorvg::init(0).ok();
-            }
-            f(guard.as_ref().expect("thorvg init failed"))
-        })
+    fn with_exclusive_engine<R>(render: impl FnOnce(&thorvg::Thorvg) -> Option<R>) -> Option<R> {
+        let _exclusive = ENGINE_GLOBALS_ARE_NOT_THREAD_SAFE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        THORVG_ENGINE.with(|engine| render(engine.as_ref()?))
     }
 
     static FAILED_SOURCES: OnceLock<DashMap<u64, ()>> = OnceLock::new();
@@ -213,7 +212,7 @@ mod native {
             return None;
         }
 
-        let rgba = with_engine(|engine| -> Option<Vec<u8>> {
+        let rgba = with_exclusive_engine(|engine| -> Option<Vec<u8>> {
             use thorvg::Paint as ThorPaint;
 
             let mut buffer = vec![0u32; (width * height) as usize];
@@ -458,6 +457,26 @@ mod tests {
             .expect("render_mid must succeed")
             .as_ref()
             .clone()
+    }
+
+    #[test]
+    fn short_lived_threads_render_concurrently_without_tearing_the_engine_down() {
+        for round in 0..150u32 {
+            let start = std::sync::Barrier::new(8);
+            std::thread::scope(|scope| {
+                for worker in 0..8u32 {
+                    let start = &start;
+                    scope.spawn(move || {
+                        start.wait();
+                        let width = 8 + worker;
+                        let height = 8 + round;
+                        let frame = test_render_frame(RED_LOTTIE.as_bytes(), 15, width, height)
+                            .expect("a valid lottie renders on every thread");
+                        assert_eq!(frame.len(), (width * height * 4) as usize);
+                    });
+                }
+            });
+        }
     }
 
     #[test]

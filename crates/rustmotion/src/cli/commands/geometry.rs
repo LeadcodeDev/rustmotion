@@ -4,9 +4,6 @@ use rustmotion::components::box_builder::{
     build_scene_from_refs, component_kind, effective_effects, BuildAnimationCtx,
 };
 use rustmotion::components::connector::RoutingMode;
-use rustmotion::components::intrinsic::{
-    CaptionIntrinsic, GradientTextIntrinsic, RichTextIntrinsic, TableIntrinsic, TextIntrinsic,
-};
 use rustmotion::components::{Arrow, ChildComponent, Component, Connector, Line};
 use rustmotion::core::css::style::{
     CssStyle, Position, TransformFn, TransformOrigin, WhiteSpace, MIN_LEGIBLE_FONT_RATIO,
@@ -185,6 +182,7 @@ fn walk(
             if !parent_clips && !container_clips(&child.component) {
                 check_unwrappable_text(
                     &child.component,
+                    box_node,
                     &child_path,
                     layout,
                     viewport,
@@ -196,6 +194,7 @@ fn walk(
             if !parent_clips && !container_clips(&child.component) {
                 check_content_overflows_box(
                     &child.component,
+                    box_node,
                     &child_path,
                     layout,
                     own_bound,
@@ -643,32 +642,48 @@ fn hint_for_viewport(component: &Component, axis: Axis, bbox: &BBox, vp: (u32, u
     }
 }
 
-fn measurer_and_nowrap(component: &Component) -> Option<(Box<dyn IntrinsicMeasure>, bool)> {
-    fn is_nowrap(ws: &Option<WhiteSpace>) -> bool {
-        matches!(ws, Some(WhiteSpace::Nowrap | WhiteSpace::Pre))
+fn is_nowrap(css: &CssStyle) -> bool {
+    matches!(css.white_space, Some(WhiteSpace::Nowrap | WhiteSpace::Pre))
+}
+
+fn wraps_by_white_space(component: &Component) -> bool {
+    matches!(
+        component,
+        Component::Text(_) | Component::GradientText(_) | Component::Caption(_)
+    )
+}
+
+fn sizes_itself(component: &Component) -> bool {
+    matches!(
+        component,
+        Component::Kbd(_) | Component::Counter(_) | Component::NumberWheel(_) | Component::Badge(_)
+    )
+}
+
+fn declares_width(css: &CssStyle) -> bool {
+    css.width.is_some() || css.max_width.is_some()
+}
+
+fn declares_height(css: &CssStyle) -> bool {
+    css.height.is_some() || css.max_height.is_some()
+}
+
+fn measured_node<'a>(
+    component: &Component,
+    box_node: &'a BoxNode,
+) -> Option<(&'a dyn IntrinsicMeasure, bool)> {
+    let intrinsic = box_node.intrinsic.as_deref()?;
+    if sizes_itself(component) && !declares_width(&box_node.css) && !declares_height(&box_node.css)
+    {
+        return None;
     }
-    match component {
-        Component::Text(t) => Some((
-            Box::new(TextIntrinsic::from_text(t)),
-            is_nowrap(&t.style.white_space),
-        )),
-        Component::GradientText(t) => Some((
-            Box::new(GradientTextIntrinsic::from_gradient_text(t)),
-            is_nowrap(&t.style.white_space),
-        )),
-        #[allow(deprecated)]
-        Component::Caption(c) => Some((
-            Box::new(CaptionIntrinsic::from_caption(c)),
-            is_nowrap(&c.style.white_space),
-        )),
-        Component::RichText(rt) => Some((Box::new(RichTextIntrinsic::from_rich_text(rt)), false)),
-        Component::Table(t) => Some((Box::new(TableIntrinsic::from_table(t)), false)),
-        _ => None,
-    }
+    let nowrap = wraps_by_white_space(component) && is_nowrap(&box_node.css);
+    Some((intrinsic, nowrap))
 }
 
 fn check_unwrappable_text(
     component: &Component,
+    box_node: &BoxNode,
     path: &str,
     layout: &BoxLayout,
     viewport: (u32, u32),
@@ -676,7 +691,7 @@ fn check_unwrappable_text(
     si: usize,
     out: &mut Vec<GeometryViolation>,
 ) {
-    let Some((intrinsic, nowrap)) = measurer_and_nowrap(component) else {
+    let Some((intrinsic, nowrap)) = measured_node(component, box_node) else {
         return;
     };
     if !nowrap {
@@ -713,6 +728,7 @@ fn check_unwrappable_text(
 
 fn check_content_overflows_box(
     component: &Component,
+    box_node: &BoxNode,
     path: &str,
     layout: &BoxLayout,
     container_bound: Option<(f32, f32)>,
@@ -721,7 +737,7 @@ fn check_content_overflows_box(
     si: usize,
     out: &mut Vec<GeometryViolation>,
 ) {
-    let Some((intrinsic, nowrap)) = measurer_and_nowrap(component) else {
+    let Some((intrinsic, nowrap)) = measured_node(component, box_node) else {
         return;
     };
 
@@ -772,8 +788,9 @@ fn check_content_overflows_box(
     );
 
     let eps = 0.5;
-    let x_over = measured_w > cw + eps;
-    let y_over = measured_h > ch + eps;
+    let self_sized = sizes_itself(component);
+    let x_over = measured_w > cw + eps && (!self_sized || declares_width(&box_node.css));
+    let y_over = measured_h > ch + eps && (!self_sized || declares_height(&box_node.css));
     if !x_over && !y_over {
         return;
     }
@@ -831,9 +848,25 @@ pub fn check_legibility(scenario: &ResolvedScenario) -> Vec<String> {
         for (si, scene) in view.scenes.iter().enumerate() {
             let indexed = deserialize_children_indexed(scene);
             let path_root = format!("views[{}].scenes[{}]", vi, si);
-            for (json_idx, child) in &indexed {
+            let json_indices: Vec<usize> = indexed.iter().map(|(i, _)| *i).collect();
+            let children: Vec<ChildComponent> = indexed.into_iter().map(|(_, c)| c).collect();
+            let viewport_f = (scenario.video.width as f32, scenario.video.height as f32);
+            let root_css = render::root_style(scene.layout.as_ref(), view.view_type.clone());
+            let built = build_scene_from_refs(children.iter(), viewport_f, root_css, None);
+            for ((json_idx, child), box_node) in json_indices
+                .iter()
+                .zip(children.iter())
+                .zip(principal_boxes(&built.root.children))
+            {
                 let path = format!("{}.children[{}]", path_root, json_idx);
-                walk_legibility(&child.component, &path, min_px, video_h, &mut warnings);
+                walk_legibility(
+                    &child.component,
+                    box_node,
+                    &path,
+                    min_px,
+                    video_h,
+                    &mut warnings,
+                );
             }
         }
     }
@@ -842,12 +875,13 @@ pub fn check_legibility(scenario: &ResolvedScenario) -> Vec<String> {
 
 fn walk_legibility(
     component: &Component,
+    box_node: &BoxNode,
     path: &str,
     min_px: f32,
     video_h: f32,
     out: &mut Vec<String>,
 ) {
-    for (label, effective_px) in text_sizes(component) {
+    for (label, effective_px) in text_sizes(component, &box_node.css) {
         if effective_px < min_px - 0.05 {
             out.push(format!(
                 "{path}: {label} renders at ~{effective_px:.0}px on a {video_h:.0}px-tall frame \
@@ -869,9 +903,14 @@ fn walk_legibility(
     }
 
     if let Some(children) = container_children(component) {
-        for (i, child) in children.iter().enumerate() {
+        for (i, (child, child_box)) in children
+            .iter()
+            .zip(principal_boxes(&box_node.children))
+            .enumerate()
+        {
             walk_legibility(
                 &child.component,
+                child_box,
                 &format!("{path}.children[{i}]"),
                 min_px,
                 video_h,
@@ -890,27 +929,27 @@ fn declares_text_autofit(component: &Component) -> bool {
 }
 
 #[allow(deprecated)]
-fn text_sizes(component: &Component) -> Vec<(&'static str, f32)> {
+fn text_sizes(component: &Component, css: &CssStyle) -> Vec<(&'static str, f32)> {
     match component {
-        Component::Text(t) => vec![("text", t.style.font_size_px_or(48.0))],
-        Component::RichText(t) => vec![("rich_text", t.style.font_size_px_or(48.0))],
-        Component::GradientText(t) => vec![("gradient_text", t.style.font_size_px_or(48.0))],
-        Component::Caption(t) => vec![("caption", t.style.font_size_px_or(48.0))],
-        Component::Counter(c) => vec![("counter", c.style.font_size_px_or(48.0))],
-        Component::Table(t) => vec![("table", t.style.font_size_px_or(14.0))],
-        Component::PillNav(p) => vec![("pill_nav", p.style.font_size_px_or(14.0))],
-        Component::Callout(c) => vec![("callout", c.style.font_size_px_or(16.0))],
-        Component::List(l) => vec![("list", l.style.font_size_px_or(16.0))],
-        Component::Kbd(k) => vec![("kbd", k.style.font_size_px_or(k.font_size))],
-        Component::Tooltip(t) => vec![("tooltip", t.style.font_size_px_or(t.font_size))],
-        Component::Marquee(m) => vec![("marquee", m.style.font_size_px_or(m.font_size))],
+        Component::Text(_) => vec![("text", css.font_size_px_or(48.0))],
+        Component::RichText(_) => vec![("rich_text", css.font_size_px_or(48.0))],
+        Component::GradientText(_) => vec![("gradient_text", css.font_size_px_or(48.0))],
+        Component::Caption(_) => vec![("caption", css.font_size_px_or(48.0))],
+        Component::Counter(_) => vec![("counter", css.font_size_px_or(48.0))],
+        Component::Table(_) => vec![("table", css.font_size_px_or(14.0))],
+        Component::PillNav(_) => vec![("pill_nav", css.font_size_px_or(14.0))],
+        Component::Callout(_) => vec![("callout", css.font_size_px_or(16.0))],
+        Component::List(_) => vec![("list", css.font_size_px_or(16.0))],
+        Component::Kbd(k) => vec![("kbd", css.font_size_px_or(k.font_size))],
+        Component::Tooltip(t) => vec![("tooltip", css.font_size_px_or(t.font_size))],
+        Component::Marquee(m) => vec![("marquee", css.font_size_px_or(m.font_size))],
         Component::Badge(b) => {
             let default_fs = match b.badge_size {
                 rustmotion::components::badge::BadgeSize::Sm => 12.0,
                 rustmotion::components::badge::BadgeSize::Md => 14.0,
                 rustmotion::components::badge::BadgeSize::Lg => 18.0,
             };
-            vec![("badge", b.style.font_size_px_or(default_fs))]
+            vec![("badge", css.font_size_px_or(default_fs))]
         }
         _ => vec![],
     }
@@ -3805,5 +3844,154 @@ mod off_grid_cut_tests {
             ]
         }"##;
         assert!(check_off_grid_cuts(&parse(json)).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod inherited_style_tests {
+    use super::*;
+
+    fn parse(json: &str) -> ResolvedScenario {
+        rustmotion::loader::load_scenario_from_source(None, Some(json)).expect("scenario loads")
+    }
+
+    fn inherited_scene(parent_style: &str, child: &str) -> ResolvedScenario {
+        parse(&format!(
+            r##"{{
+                "video": {{ "width": 320, "height": 180 }},
+                "scenes": [{{
+                    "duration": 1.0,
+                    "children": [{{
+                        "type": "div",
+                        "style": {{ {parent_style} }},
+                        "children": [{child}]
+                    }}]
+                }}]
+            }}"##
+        ))
+    }
+
+    fn kinds_of(violations: &[GeometryViolation], kind: ViolationKind) -> Vec<&GeometryViolation> {
+        violations.iter().filter(|v| v.kind == kind).collect()
+    }
+
+    #[test]
+    fn nowrap_text_measures_with_the_font_size_it_inherits() {
+        let scenario = inherited_scene(
+            r#""font-size": 80, "width": 320"#,
+            r#"{ "type": "text", "content": "AAAAAAAA",
+                 "style": { "white-space": "nowrap", "max-width": 300 } }"#,
+        );
+        let violations = validate_geometry(&scenario);
+        let hits = kinds_of(&violations, ViolationKind::UnwrappableTextOverflow);
+        assert_eq!(hits.len(), 1, "got: {violations:?}");
+        assert_eq!(hits[0].path, "views[0].scenes[0].children[0].children[0]");
+        assert_eq!(hits[0].component, "text");
+    }
+
+    #[test]
+    fn nowrap_text_is_not_flagged_for_a_height_it_does_not_have_once_the_parent_font_is_small() {
+        let scenario = inherited_scene(
+            r#""font-size": 12"#,
+            r#"{ "type": "text", "content": "AAAAAAAAAAAAAAAA",
+                 "style": { "white-space": "nowrap", "height": 20 } }"#,
+        );
+        let violations = validate_geometry(&scenario);
+        assert!(
+            kinds_of(&violations, ViolationKind::ContentOverflowsBox).is_empty(),
+            "got: {violations:?}"
+        );
+    }
+
+    #[test]
+    fn nowrap_is_inherited_from_the_parent_like_the_renderer_does() {
+        let scenario = inherited_scene(
+            r#""font-size": 80, "white-space": "nowrap", "width": 320"#,
+            r#"{ "type": "text", "content": "AAAAAAAA", "style": { "max-width": 300 } }"#,
+        );
+        let violations = validate_geometry(&scenario);
+        assert_eq!(
+            kinds_of(&violations, ViolationKind::UnwrappableTextOverflow).len(),
+            1,
+            "got: {violations:?}"
+        );
+    }
+
+    fn assert_self_sized_overflow(component: &str, kind_name: &str) {
+        let narrow = inherited_scene(
+            r#""font-size": 40"#,
+            &format!(
+                r#"{{ "type": "{kind_name}", {component}, "style": {{ "width": 20, "height": 80 }} }}"#
+            ),
+        );
+        let violations = validate_geometry(&narrow);
+        let hits = kinds_of(&violations, ViolationKind::ContentOverflowsBox);
+        assert_eq!(hits.len(), 1, "{kind_name} narrow: {violations:?}");
+        assert_eq!(hits[0].component, kind_name);
+        assert_eq!(hits[0].path, "views[0].scenes[0].children[0].children[0]");
+
+        let free = inherited_scene(
+            r#""font-size": 12"#,
+            &format!(r#"{{ "type": "{kind_name}", {component} }}"#),
+        );
+        let violations = validate_geometry(&free);
+        assert!(
+            kinds_of(&violations, ViolationKind::ContentOverflowsBox).is_empty(),
+            "{kind_name} free: {violations:?}"
+        );
+    }
+
+    #[test]
+    fn kbd_is_measured_against_an_explicit_box() {
+        assert_self_sized_overflow(r#""key": "ENTER""#, "kbd");
+    }
+
+    #[test]
+    fn counter_is_measured_against_an_explicit_box() {
+        assert_self_sized_overflow(r#""from": 0, "to": 123456"#, "counter");
+    }
+
+    #[test]
+    fn number_wheel_is_measured_against_an_explicit_box() {
+        assert_self_sized_overflow(r#""value": "123456""#, "number_wheel");
+    }
+
+    #[test]
+    fn counter_squeezed_only_by_its_parent_is_not_flagged() {
+        let scenario = inherited_scene(
+            r#""width": 100"#,
+            r#"{ "type": "counter", "from": 0, "to": 123456,
+                 "style": { "font-size": 60, "height": 100 } }"#,
+        );
+        let violations = validate_geometry(&scenario);
+        assert!(
+            kinds_of(&violations, ViolationKind::ContentOverflowsBox).is_empty(),
+            "got: {violations:?}"
+        );
+    }
+
+    #[test]
+    fn badge_is_measured_against_an_explicit_box() {
+        assert_self_sized_overflow(r#""text": "Notifications""#, "badge");
+    }
+
+    #[test]
+    fn legibility_reads_the_inherited_font_size() {
+        let scenario = parse(
+            r##"{
+                "video": { "width": 1920, "height": 1080 },
+                "scenes": [{
+                    "duration": 1.0,
+                    "children": [{
+                        "type": "div",
+                        "style": { "font-size": 11 },
+                        "children": [{ "type": "text", "content": "fine print" }]
+                    }]
+                }]
+            }"##,
+        );
+        let warnings = check_legibility(&scenario);
+        assert_eq!(warnings.len(), 1, "got: {warnings:?}");
+        assert!(warnings[0].contains("11px"), "got: {}", warnings[0]);
     }
 }

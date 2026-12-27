@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use crate::components::{ChildComponent, Component};
 use crate::encode::video::slide_scene_spans;
 use crate::schema::{AudioTrack, ResolvedScenario, ViewType};
+use rustmotion_core::engine::renderer::{reject_remote_video_src, LOCAL_FILES_ONLY};
 
 pub struct TimelineOffsets {
     pub scene_starts: Vec<Vec<f64>>,
@@ -227,6 +228,11 @@ fn extract_audio_to_wav(
     trim_end: Option<f64>,
     rate: f64,
 ) -> Option<PathBuf> {
+    if let Err(e) = reject_remote_video_src(src) {
+        eprintln!("rustmotion: embedded-video audio: {e}. Skipping.");
+        return None;
+    }
+
     let wav_path = wav_cache_path(src, trim_start, trim_end, rate);
 
     if cached_wav_is_trustworthy(&wav_path) {
@@ -235,7 +241,7 @@ fn extract_audio_to_wav(
 
     let partial_path = partial_wav_path(&wav_path);
 
-    let mut args: Vec<String> = Vec::new();
+    let mut args: Vec<String> = LOCAL_FILES_ONLY.map(str::to_string).to_vec();
 
     if trim_start > 0.0 {
         args.push("-ss".to_string());

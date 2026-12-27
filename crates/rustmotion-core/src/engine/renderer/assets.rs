@@ -67,6 +67,21 @@ pub fn icon_cache_dir() -> PathBuf {
     base.join("rustmotion").join("icons")
 }
 
+fn is_icon_name_part(part: &str) -> bool {
+    !part.is_empty()
+        && part
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+}
+
+fn split_icon_name(icon: &str) -> Result<(&str, &str)> {
+    icon.split_once(':')
+        .filter(|(prefix, name)| is_icon_name_part(prefix) && is_icon_name_part(name))
+        .ok_or_else(|| RustmotionError::InvalidIconFormat {
+            icon: icon.to_string(),
+        })
+}
+
 pub fn icon_source_cache_file(cache_dir: &Path, icon: &str) -> PathBuf {
     cache_dir.join(format!("{}.svg", icon.replace(':', "_")))
 }
@@ -228,11 +243,7 @@ pub fn fetch_icon_svg_in(
     height: u32,
     cache_dir: &Path,
 ) -> Result<Vec<u8>> {
-    let (prefix, name) =
-        icon.split_once(':')
-            .ok_or_else(|| RustmotionError::InvalidIconFormat {
-                icon: icon.to_string(),
-            })?;
+    let (prefix, name) = split_icon_name(icon)?;
     let hex_color = color.trim_start_matches('#');
     let width = width.max(1);
     let height = height.max(1);
@@ -306,7 +317,9 @@ pub fn ffmpeg_available() -> bool {
         .unwrap_or(false)
 }
 
-fn reject_remote_video_src(src: &str) -> Result<()> {
+pub const LOCAL_FILES_ONLY: [&str; 2] = ["-protocol_whitelist", "file"];
+
+pub fn reject_remote_video_src(src: &str) -> Result<()> {
     let Some(scheme_end) = src.find("://") else {
         return Ok(());
     };
@@ -328,9 +341,8 @@ fn reject_remote_video_src(src: &str) -> Result<()> {
 pub fn extract_video_frame(src: &str, time: f64, width: u32, height: u32) -> Result<Vec<u8>> {
     reject_remote_video_src(src)?;
     let output = std::process::Command::new("ffmpeg")
+        .args(LOCAL_FILES_ONLY)
         .args([
-            "-protocol_whitelist",
-            "file",
             "-ss",
             &format!("{:.3}", time),
             "-i",
@@ -436,6 +448,7 @@ fn parse_frame_rate(s: &str) -> Option<f64> {
 }
 
 pub fn probe_video_metadata(src: &str) -> Result<VideoProbe> {
+    reject_remote_video_src(src)?;
     if !ffprobe_available() {
         return Err(RustmotionError::Generic(format!(
             "Cannot read metadata for '{src}': ffprobe not found on PATH. ffprobe ships with \
@@ -445,6 +458,7 @@ pub fn probe_video_metadata(src: &str) -> Result<VideoProbe> {
     }
 
     let output = std::process::Command::new("ffprobe")
+        .args(LOCAL_FILES_ONLY)
         .args([
             "-v",
             "error",
@@ -454,6 +468,7 @@ pub fn probe_video_metadata(src: &str) -> Result<VideoProbe> {
             "-show_format",
             "-of",
             "json",
+            "-i",
             src,
         ])
         .output()
@@ -693,6 +708,40 @@ mod tests {
             "unreadable content must be an error, not a panic"
         );
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn an_icon_name_that_leaves_the_cache_directory_is_refused_before_any_read() {
+        let root = scratch_path("icon_escape");
+        let cache_dir = root.join("icons");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::write(root.join("outside.svg"), b"<svg/>").unwrap();
+        for icon in [
+            "x:/../../outside",
+            "..:outside",
+            "lucide:a/b",
+            "lucide:home?x=1",
+            "lucide:a#b",
+            "lucide:",
+            ":home",
+            "lucide:a.b",
+            "lucide:a\\b",
+        ] {
+            assert!(
+                matches!(
+                    fetch_icon_svg_in(icon, "#fff", 24, 24, &cache_dir),
+                    Err(RustmotionError::InvalidIconFormat { .. })
+                ),
+                "{icon} must be refused as a malformed name"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn probing_a_remote_video_src_is_refused_by_its_scheme() {
+        let err = probe_video_metadata("http://127.0.0.1:9/a.mp4").unwrap_err();
+        assert!(err.to_string().contains("RM-42"), "{err}");
     }
 
     #[test]
