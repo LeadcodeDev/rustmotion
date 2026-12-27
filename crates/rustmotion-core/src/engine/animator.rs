@@ -110,10 +110,14 @@ impl ResolvedCharAnimation {
     }
 }
 
+pub struct KeyframeGroup {
+    pub animations: Vec<Animation>,
+    pub repeat: bool,
+}
+
 pub struct ExtractedEffects<'a> {
     pub presets: Vec<(AnimationPreset, PresetConfig)>,
-    pub keyframe_animations: Vec<Animation>,
-    pub keyframes_loop: bool,
+    pub keyframe_groups: Vec<KeyframeGroup>,
     pub wiggles: Vec<&'a WiggleConfig>,
     pub orbits: Vec<&'a OrbitConfig>,
     pub motion_paths: Vec<&'a MotionPathConfig>,
@@ -132,8 +136,7 @@ pub fn find_glow_effect(effects: &[AnimationEffect]) -> Option<&GlowConfig> {
 pub fn extract_effects(effects: &[AnimationEffect]) -> ExtractedEffects<'_> {
     let mut result = ExtractedEffects {
         presets: Vec::new(),
-        keyframe_animations: Vec::new(),
-        keyframes_loop: false,
+        keyframe_groups: Vec::new(),
         wiggles: Vec::new(),
         orbits: Vec::new(),
         motion_paths: Vec::new(),
@@ -197,18 +200,21 @@ pub fn extract_effects(effects: &[AnimationEffect]) -> ExtractedEffects<'_> {
                     result.orbits.push(config);
                 }
                 AnimationEffect::Keyframes(config) => {
-                    result
-                        .keyframe_animations
-                        .extend(config.keyframes.iter().map(|anim| {
+                    let animations = config
+                        .keyframes
+                        .iter()
+                        .map(|anim| {
                             let mut a = anim.clone();
                             for kf in &mut a.keyframes {
                                 kf.time += config.delay;
                             }
                             a
-                        }));
-                    if config.repeat {
-                        result.keyframes_loop = true;
-                    }
+                        })
+                        .collect();
+                    result.keyframe_groups.push(KeyframeGroup {
+                        animations,
+                        repeat: config.repeat,
+                    });
                 }
                 AnimationEffect::TiltIn(config) => {
                     let delay = config.delay;
@@ -217,7 +223,7 @@ pub fn extract_effects(effects: &[AnimationEffect]) -> ExtractedEffects<'_> {
                     let ry = config.rotate_y.unwrap_or(-15.0);
                     let persp = config.perspective.unwrap_or(1000.0);
                     let sc = config.scale_from.unwrap_or(0.9);
-                    result.keyframe_animations.extend([
+                    let animations = vec![
                         kf_anim(
                             "opacity",
                             delay,
@@ -230,10 +236,11 @@ pub fn extract_effects(effects: &[AnimationEffect]) -> ExtractedEffects<'_> {
                         kf_anim("rotate_y", delay, ry, end, 0.0, EasingType::EaseOutCubic),
                         kf_anim("perspective", delay, persp, end, persp, EasingType::Linear),
                         kf_anim("scale", delay, sc, end, 1.0, EasingType::EaseOutCubic),
-                    ]);
-                    if config.repeat {
-                        result.keyframes_loop = true;
-                    }
+                    ];
+                    result.keyframe_groups.push(KeyframeGroup {
+                        animations,
+                        repeat: config.repeat,
+                    });
                 }
                 AnimationEffect::MotionBlur(config) => {
                     result.motion_blur = Some(config.intensity);
@@ -864,19 +871,18 @@ pub fn resolve_props_for_effects(
         let p = resolve_animations(&[], Some(preset), Some(preset_config), time, scene_duration);
         props.merge(&p);
     }
-    if !extracted.keyframe_animations.is_empty() {
-        let loop_cfg = PresetConfig {
-            repeat: extracted.keyframes_loop,
-            ..Default::default()
-        };
-        let kp = resolve_animations(
-            &extracted.keyframe_animations,
-            None,
-            Some(&loop_cfg),
-            time,
-            scene_duration,
-        );
-        props.merge(&kp);
+    if !extracted.keyframe_groups.is_empty() {
+        let mut keyframed = AnimatedProperties::default();
+        for group in &extracted.keyframe_groups {
+            let config = PresetConfig {
+                repeat: group.repeat,
+                ..Default::default()
+            };
+            for anim in &group.animations {
+                apply_animation(&mut keyframed, anim, time, &config);
+            }
+        }
+        props.merge(&keyframed);
     }
     if !extracted.wiggles.is_empty() {
         let wiggles: Vec<_> = extracted.wiggles.iter().copied().cloned().collect();
@@ -906,7 +912,6 @@ pub fn resolve_animations(
     let mut props = AnimatedProperties::default();
 
     let config = preset_config.cloned().unwrap_or_default();
-    let should_loop = config.repeat;
 
     let preset_animations = preset.map(|p| expand_preset(p, &config, scene_duration));
 
@@ -919,23 +924,31 @@ pub fn resolve_animations(
         .collect();
 
     for anim in all_animations {
-        let anim_time = if should_loop {
-            cycle_time(anim, time, &config)
-        } else {
-            time
-        };
-        let resolved = resolve_animation_value_full(anim, anim_time);
-        match resolved {
-            ResolvedValue::Number(value) => apply_property(&mut props, &anim.property, value),
-            ResolvedValue::Color(color) => {
-                if anim.property == "color" {
-                    props.color = Some(color);
-                }
-            }
-        }
+        apply_animation(&mut props, anim, time, &config);
     }
 
     props
+}
+
+fn apply_animation(
+    props: &mut AnimatedProperties,
+    anim: &Animation,
+    time: f64,
+    config: &PresetConfig,
+) {
+    let anim_time = if config.repeat {
+        cycle_time(anim, time, config)
+    } else {
+        time
+    };
+    match resolve_animation_value_full(anim, anim_time) {
+        ResolvedValue::Number(value) => apply_property(props, &anim.property, value),
+        ResolvedValue::Color(color) => {
+            if anim.property == "color" {
+                props.color = Some(color);
+            }
+        }
+    }
 }
 
 fn cycle_time(anim: &Animation, time: f64, config: &PresetConfig) -> f64 {
@@ -2480,6 +2493,36 @@ mod keyframes_loop_tests {
             (opacity - 0.5).abs() < 0.05,
             "looping keyframes at t=2.5 must wrap to local t=0.5 (opacity ~0.5), got {opacity}"
         );
+    }
+
+    #[test]
+    fn a_looping_keyframes_effect_does_not_loop_its_non_looping_sibling() {
+        let track = |property: &str, repeat: bool| -> AnimationEffect {
+            serde_json::from_value(serde_json::json!({
+                "name": "keyframes",
+                "loop": repeat,
+                "keyframes": [{ "property": property, "easing": "linear", "keyframes": [
+                    { "time": 0.0, "value": 0.0 }, { "time": 1.0, "value": 1.0 }
+                ] }]
+            }))
+            .expect("keyframes fixture")
+        };
+        for effects in [
+            [track("opacity", false), track("translate_x", true)],
+            [track("translate_x", true), track("opacity", false)],
+        ] {
+            let props = resolve_props_for_effects(&effects, 2.5, 5.0);
+            assert!(
+                (props.opacity - 1.0).abs() < 1e-3,
+                "the one-shot fade must stay at 1.0, got {}",
+                props.opacity
+            );
+            assert!(
+                (props.translate_x - 0.5).abs() < 0.05,
+                "the looping track must still wrap, got {}",
+                props.translate_x
+            );
+        }
     }
 
     #[test]
