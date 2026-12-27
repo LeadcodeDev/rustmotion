@@ -311,7 +311,7 @@ Read individual rule files for detailed explanations, GOOD/BAD examples, and con
 ### Architecture (pour contribuer au code)
 
 - [rules/paint-context.md](rules/paint-context.md) - Painter trait API: paint_content(canvas, layout, props, ctx) — remplace l'ancien Widget
-- [rules/module-structure.md](rules/module-structure.md) - Structure des crates: rustmotion-core (css/, engine/, traits/) + rustmotion-components (57 composants)
+- [rules/module-structure.md](rules/module-structure.md) - Structure des crates: rustmotion-core (css/, engine/, traits/) + rustmotion-components (54 composants)
 
 ---
 

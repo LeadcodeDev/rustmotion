@@ -22,7 +22,7 @@ CLI :
 - `--fix` — auto-fix sûr : retrait de `style.white-space` sur `unwrappable_text_overflow` (retour au wrapping), et `text-autofit: true` sur `content_overflows_box` pour `text`/`gradient_text`. Les débordements de viewport restent non corrigés : ils demandent un arbitrage de mise en page. `--fix` **refuse** d'écrire sur un scénario templaté, utilisant `include`, ou utilisant `for-each`/`use` — les index de chemin ne correspondraient plus à la source.
 - `--report r.json` — rapport JSON
 - `--strict-anim` — vérification frame par frame ; ajoute la détection `animated_text_overflow` (transform animé qui sort du viewport à un instant échantillonné). L'échantillonnage s'arrête à `scene.freeze_at`, puisque rien n'est rendu au-delà.
-- `--strict-attrs` — promeut en erreurs les attributs inconnus (détection schéma + did-you-mean, activée par défaut en warnings)
+- `--strict-attrs` — déprécié, sans effet : les attributs inconnus sont des erreurs par défaut (détection schéma + did-you-mean)
 
 `rustmotion schema` exporte un Draft-7 qui accepte un scénario **templaté** (`"$delay"` passe là où un nombre est déclaré) et qui aiguille chaque union sur son tag, pour qu'un validateur nomme la propriété fautive. Ce que `validate` accepte, le schéma l'accepte : c'est verrouillé par `tests/exported_schema_accepts_the_examples.rs`, qui valide les 15 exemples du dépôt contre ce que la commande imprime vraiment.
 - `--lenient` — warnings au lieu d'errors
@@ -84,7 +84,8 @@ command.
 - `--codec h265` muxes into mp4/mov with `-tag:v hvc1`. ffmpeg writes HEVC as `hev1` unless told otherwise, and AVFoundation — QuickTime, Safari, `avconvert` — opens nothing but `hvc1`, so the default produced a file that encoded correctly and would not play. mkv carries no such tag, and the hardware encoders go through the same muxer, so they get it too.
 - `--hardware-acceleration` sonde `ffmpeg -encoders` et bascule sur VideoToolbox/NVENC/QSV/AMF si la machine en offre un. Indisponible → message explicite et repli logiciel, jamais de bascule silencieuse. Le CRF n'a pas de sens sur la plupart des encodeurs matériels : le passer avec l'accélération produit un avertissement.
 - `--frames a-b` rend une plage de frames en segment autonome, avec **sa** tranche d'audio (les pistes ne repartent pas de zéro). `rustmotion concat seg1.mp4 seg2.mp4 -o out.mp4` les recolle via le concat demuxer de ffmpeg. C'est la brique d'un rendu distribué.
-- Sans ffmpeg, le fallback openh264 intégré encode en 8-bit
+- Sans ffmpeg, le fallback openh264 intégré n'écrit que du H.264 8-bit en mp4. Un autre codec, un autre conteneur ou `--transparent` est refusé en nommant ffmpeg ; `--crf` est ignoré avec un avertissement.
+- Limites d'un scénario résolu (`limits.rs`) : 16384 px par côté, 1000 fps, 1 000 000 frames au total. Au-delà, le chargement échoue en nommant le champ.
 - Pour les vidéos avec des gradients sombres, recommander `--codec prores` pour une qualité maximale
 
 ## Factorisation : `components`, `for-each`, `use`
@@ -123,7 +124,7 @@ La vue **`world`** est le seul mécanisme qui produit une continuité réelle en
 
 > `grid_dots` marks the intersections and reads as a texture; `grid_lines` is a grid of ruled **lines** and reads as a structure — the one to put behind a chart or a code panel. Config: `cell`, `weight`, `color`, plus `major_every`/`major_weight` for the graph-paper effect.
 
-## Composants disponibles (61)
+## Composants disponibles (54)
 
 ### Basiques
 `text`, `shape`, `image`, `icon`, `svg`, `video`, `gif`, `caption`, `rich_text`, `gradient_text`
@@ -337,7 +338,7 @@ Les 1 671 `///` restants sont du **texte d'interface**, pas des commentaires :
 | Lu par | Où | Ce que ça produit |
 |---|---|---|
 | `clap` | types dérivant `Parser`/`Subcommand`/`Args`/`ValueEnum` | le texte de `rustmotion --help` |
-| `schemars` | types dérivant `JsonSchema`, et leurs champs | les `description` du schéma exporté, que `validate --strict-attrs` consomme |
+| `schemars` | types dérivant `JsonSchema`, et leurs champs | les `description` du schéma exporté, que `validate` consomme |
 
 Les retirer n'enlèverait pas un commentaire, ça viderait `--help` et 1 223
 descriptions du schéma. Ils ne vivent donc que **sur un type portant l'un de ces
@@ -364,7 +365,7 @@ commentaire, et il n'a pas sa place.
 ### Tests
 
 ```bash
-cargo test --workspace        # ~200 tests (layout + serde round-trip + pixel regressions + smoke)
+cargo test --workspace        # 2000+ tests (layout + serde round-trip + pixel regressions + smoke)
 cargo check                   # Vérification compilation
 rustmotion validate file.json # Validation scénario
 ```
