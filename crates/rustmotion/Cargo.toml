@@ -63,7 +63,6 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 resvg = "0.44"
 usvg = "0.44"
 tiny-skia = "0.11"
-ureq = "3"
 rustfft = "6"
 
 # Dépendances du studio (`src/studio/`), toutes optionnelles : le feature
@@ -71,7 +70,6 @@ rustfft = "6"
 gpui-kit = { version = "=0.6.6", optional = true }
 gpui-component = { version = "0.6.6", optional = true }
 smallvec = { version = "1", optional = true }
-tokio = { version = "1", features = ["time"], optional = true }
 rfd = { version = "0.17", optional = true }
 rodio = { version = "0.22", default-features = false, features = [
     "playback",
@@ -94,7 +92,6 @@ studio = [
     "dep:gpui-kit",
     "dep:gpui-component",
     "dep:smallvec",
-    "dep:tokio",
     "dep:rfd",
     "dep:rodio",
     "dep:palette",
