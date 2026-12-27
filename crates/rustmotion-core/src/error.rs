@@ -42,7 +42,7 @@ pub enum RustmotionError {
     #[error("Failed to create pixmap for {target}")]
     PixmapCreation { target: String },
 
-    #[error("Invalid icon format: '{icon}' (expected 'prefix:name')")]
+    #[error("Invalid icon format: '{icon}' (expected 'prefix:name', each part made of letters, digits, '-' or '_')")]
     InvalidIconFormat { icon: String },
 
     #[error("Failed to fetch icon '{icon}': {reason}")]
