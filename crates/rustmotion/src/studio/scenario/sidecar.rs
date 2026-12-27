@@ -61,7 +61,8 @@ fn write_sidecar(html_path: &Path, annotations: &[Value]) -> Result<(), String> 
     let doc = serde_json::json!({ "annotations": annotations });
     let text = serde_json::to_string_pretty(&doc).map_err(|e| format!("json: {e}"))?;
     let p = sidecar_path(html_path);
-    std::fs::write(&p, text).map_err(|e| format!("write {}: {e}", p.display()))
+    rustmotion_core::atomic_file::write_atomic(&p, text.as_bytes())
+        .map_err(|e| format!("write {}: {e}", p.display()))
 }
 
 #[cfg(test)]
