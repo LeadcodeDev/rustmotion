@@ -9,13 +9,22 @@ pub fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
     let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let temporary = temporary_sibling(&target)?;
 
-    let outcome = write_synced(&temporary, contents)
+    let staged = write_synced(&temporary, contents);
+    if is_permission_denied(&staged) && target.is_file() {
+        return fs::write(&target, contents);
+    }
+
+    let outcome = staged
         .and_then(|()| copy_permissions(&target, &temporary))
         .and_then(|()| fs::rename(&temporary, &target));
     if outcome.is_err() {
         let _ = fs::remove_file(&temporary);
     }
     outcome
+}
+
+fn is_permission_denied(outcome: &io::Result<()>) -> bool {
+    matches!(outcome, Err(e) if e.kind() == io::ErrorKind::PermissionDenied)
 }
 
 fn temporary_sibling(target: &Path) -> io::Result<PathBuf> {
@@ -62,6 +71,21 @@ mod tests {
 
     fn entries(dir: &Path) -> usize {
         fs::read_dir(dir).unwrap().count()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_writable_file_in_a_read_only_directory_is_still_saved() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("read_only_dir");
+        let path = dir.join("scenario.json");
+        fs::write(&path, b"one").unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let outcome = write_atomic(&path, b"two");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        outcome.unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"two");
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
