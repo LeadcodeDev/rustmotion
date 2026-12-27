@@ -1,5 +1,6 @@
 use rustmotion::encode::video::quantised_spans;
 use rustmotion::error::{Result, RustmotionError};
+use rustmotion_core::atomic_file::write_atomic;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
@@ -109,7 +110,7 @@ pub fn cmd_migrate(input: &PathBuf, output: Option<&Path>) -> Result<()> {
     })?;
 
     let dest = output.unwrap_or(input.as_path());
-    std::fs::write(dest, &pretty).map_err(|e| RustmotionError::FileRead {
+    write_atomic(dest, pretty.as_bytes()).map_err(|e| RustmotionError::FileRead {
         path: dest.display().to_string(),
         source: e,
     })?;

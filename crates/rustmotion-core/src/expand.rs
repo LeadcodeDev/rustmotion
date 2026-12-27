@@ -51,6 +51,47 @@ struct ForEachDirective {
     template: Value,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceDirective {
+    Include,
+    Components,
+    ForEach,
+    Use,
+}
+
+impl SourceDirective {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Include => "include",
+            Self::Components => "components",
+            Self::ForEach => "for-each",
+            Self::Use => "use",
+        }
+    }
+}
+
+pub fn find_source_directive(source: &Value) -> Option<SourceDirective> {
+    if source.get("components").is_some() {
+        return Some(SourceDirective::Components);
+    }
+    find_nested_directive(source)
+}
+
+fn find_nested_directive(value: &Value) -> Option<SourceDirective> {
+    match value {
+        Value::Object(map) => [
+            SourceDirective::Include,
+            SourceDirective::ForEach,
+            SourceDirective::Use,
+        ]
+        .into_iter()
+        .find(|directive| map.contains_key(directive.key()))
+        .or_else(|| map.values().find_map(find_nested_directive)),
+        Value::Array(items) => items.iter().find_map(find_nested_directive),
+        _ => None,
+    }
+}
+
 fn is_for_each(v: &Value) -> bool {
     matches!(v, Value::Object(m) if m.contains_key("for-each"))
 }
