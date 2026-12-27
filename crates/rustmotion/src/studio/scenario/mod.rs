@@ -15,8 +15,9 @@ pub use edit::{
 pub use history::{history_slot, record_edit, redo, set_saving, undo, SharedHistory};
 pub use model::{empty_scenario, Shared, StudioModel};
 pub use optimistic::{
-    apply_optimistic, is_self_write, note_self_write, pending_write_slot, queue_mutation,
-    resolve_flush, self_write_slot, take_pending, Mutation, PendingWrites,
+    apply_optimistic, apply_or_report, is_self_write, note_self_write, pending_write_slot,
+    queue_mutation, resolve_flush, resolve_flush_at, self_write_slot, take_pending,
+    write_noting_self, Mutation, PendingWrites,
 };
 pub use sidecar::{append_sidecar_annotation, remove_sidecar_annotation};
 

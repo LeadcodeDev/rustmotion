@@ -39,14 +39,35 @@ pub fn apply_optimistic(shared: &Shared, mutation: &Mutation) -> Result<(), Stri
             .map_err(|e| format!("transpile: {e}"))?;
         let annotations = super::sidecar::read_sidecar(&path).unwrap_or_default();
         let new_raw = super::sidecar::merge_annotations(transpiled, annotations);
-        let scenario = rebuild_from_value(&new_raw)?;
+        let scenario = rebuild_from_value(&new_raw, &path)?;
         commit(&mut m, scenario, new_raw, Some(new_source));
     } else {
+        refuse_templated_source(&m.raw)?;
         let new_raw = apply_to_raw(m.raw.clone(), mutation).ok_or("mutation didn't apply")?;
-        let scenario = rebuild_from_value(&new_raw)?;
+        let scenario = rebuild_from_value(&new_raw, &path)?;
         commit(&mut m, scenario, new_raw, None);
     }
     Ok(())
+}
+
+pub fn apply_or_report(shared: &Shared, mutation: &Mutation) -> Result<(), String> {
+    let result = apply_optimistic(shared, mutation);
+    if let Err(message) = &result {
+        let mut m = shared.lock().unwrap_or_else(|e| e.into_inner());
+        m.write_error = Some(message.clone());
+        m.generation = m.generation.wrapping_add(1);
+    }
+    result
+}
+
+fn refuse_templated_source(source: &Value) -> Result<(), String> {
+    match rustmotion::expand::find_source_directive(source) {
+        Some(directive) => Err(format!(
+            "This scenario uses `{}`: a selected node belongs to the expanded tree, so the edit cannot be mapped back to the file. Edit the file by hand.",
+            directive.key()
+        )),
+        None => Ok(()),
+    }
 }
 
 pub fn adopt_source(shared: &Shared, path: &Path, source: &str) -> Result<(), String> {
@@ -56,11 +77,11 @@ pub fn adopt_source(shared: &Shared, path: &Path, source: &str) -> Result<(), St
             .map_err(|e| format!("transpile: {e}"))?;
         let annotations = super::sidecar::read_sidecar(path).unwrap_or_default();
         let new_raw = super::sidecar::merge_annotations(transpiled, annotations);
-        let scenario = rebuild_from_value(&new_raw)?;
+        let scenario = rebuild_from_value(&new_raw, path)?;
         commit(&mut m, scenario, new_raw, Some(source.to_string()));
     } else {
         let new_raw: Value = serde_json::from_str(source).map_err(|e| format!("parse: {e}"))?;
-        let scenario = rebuild_from_value(&new_raw)?;
+        let scenario = rebuild_from_value(&new_raw, path)?;
         commit(&mut m, scenario, new_raw, None);
     }
     Ok(())
@@ -200,6 +221,9 @@ pub fn resolve_flush(
     } else {
         let mut value: Value =
             serde_json::from_str(disk_content).map_err(|e| format!("parse: {e}"))?;
+        if !mutations.is_empty() {
+            refuse_templated_source(&value)?;
+        }
         let mut changed = false;
         for mutation in mutations {
             if let Some(updated) = apply_to_raw(value.clone(), mutation) {
@@ -215,9 +239,41 @@ pub fn resolve_flush(
     }
 }
 
-fn rebuild_from_value(raw: &Value) -> Result<ResolvedScenario, String> {
-    let json = serde_json::to_string(raw).map_err(|e| format!("serialize: {e}"))?;
-    rustmotion::loader::load_scenario_from_source(None, Some(&json)).map_err(|e| e.to_string())
+pub fn resolve_flush_at(
+    path: &Path,
+    disk_content: &str,
+    is_html: bool,
+    mutations: &[Mutation],
+) -> Result<Option<String>, String> {
+    let flushed = resolve_flush(disk_content, is_html, mutations)?;
+    if is_html {
+        return Ok(flushed);
+    }
+    let Some(text) = &flushed else {
+        return Ok(None);
+    };
+    if loads_at(path, disk_content).is_ok() {
+        loads_at(path, text)
+            .map_err(|e| format!("The edit would leave a scenario that does not load: {e}"))?;
+    }
+    Ok(flushed)
+}
+
+fn loads_at(path: &Path, text: &str) -> Result<(), String> {
+    let document: Value = serde_json::from_str(text).map_err(|e| format!("parse: {e}"))?;
+    rebuild_from_value(&document, path).map(|_| ())
+}
+
+pub fn write_noting_self(slot: &SelfWrites, path: &Path, content: &str) -> Result<(), String> {
+    note_self_write(slot, path, content);
+    rustmotion_core::atomic_file::write_atomic(path, content.as_bytes()).map_err(|e| {
+        clear_self_write(slot, path);
+        format!("write: {e}")
+    })
+}
+
+fn rebuild_from_value(raw: &Value, path: &Path) -> Result<ResolvedScenario, String> {
+    rustmotion::loader::load_scenario_document_at(raw.clone(), path).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -478,5 +534,138 @@ mod tests {
             json!(48)
         );
         let _ = std::fs::remove_file(&path);
+    }
+
+    const TEMPLATED: &str = r##"{ "video": { "width": 640, "height": 360 },
+        "scenes": [ { "duration": 1.0, "children": [
+            { "for-each": [ { "t": "a" }, { "t": "b" } ],
+              "template": { "type": "text", "content": "$t" } }
+        ] } ] }"##;
+
+    fn font_size_mutation() -> Mutation {
+        Mutation::Style {
+            pointer: "/scenes/0/children/1".into(),
+            prop: "font-size".into(),
+            value: json!(64),
+        }
+    }
+
+    #[test]
+    fn a_templated_source_refuses_the_optimistic_edit_and_names_the_directive() {
+        let path = temp_json("tpl_opt", TEMPLATED);
+        let shared = model_for(&path);
+        let (generation, raw) = {
+            let m = shared.lock().unwrap();
+            (m.generation, m.raw.clone())
+        };
+        let err = apply_optimistic(&shared, &font_size_mutation()).unwrap_err();
+        assert!(err.contains("for-each"), "{err}");
+        assert!(err.contains("by hand"), "{err}");
+        let m = shared.lock().unwrap();
+        assert_eq!(m.generation, generation);
+        assert_eq!(m.raw, raw);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_templated_source_refuses_the_flush_so_the_disk_is_never_rewritten() {
+        for (tag, doc) in [
+            ("for-each", TEMPLATED.to_string()),
+            (
+                "components",
+                DOC.replacen("\"scenes\"", "\"components\": {}, \"scenes\"", 1),
+            ),
+        ] {
+            let err = resolve_flush(&doc, false, &[font_size_mutation()]).unwrap_err();
+            assert!(err.contains(tag), "{err}");
+        }
+        assert_eq!(resolve_flush(TEMPLATED, false, &[]), Ok(None));
+    }
+
+    #[test]
+    fn a_failed_optimistic_edit_is_reported_through_write_error() {
+        let path = temp_json("report", DOC);
+        let shared = model_for(&path);
+        let generation = shared.lock().unwrap().generation;
+        let bad = Mutation::Field {
+            pointer: "/video".into(),
+            field: "width".into(),
+            value: json!("abc"),
+        };
+        assert!(apply_or_report(&shared, &bad).is_err());
+        let m = shared.lock().unwrap();
+        assert!(m.write_error.is_some());
+        assert!(m.generation > generation);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_flush_that_would_not_load_is_refused_but_a_broken_file_may_be_repaired() {
+        let path = temp_json("verify", DOC);
+        let bad = Mutation::Field {
+            pointer: "/video".into(),
+            field: "width".into(),
+            value: json!("abc"),
+        };
+        let err = resolve_flush_at(&path, DOC, false, std::slice::from_ref(&bad)).unwrap_err();
+        assert!(err.contains("does not load"), "{err}");
+        assert!(resolve_flush(DOC, false, std::slice::from_ref(&bad))
+            .unwrap()
+            .is_some());
+
+        let broken = DOC.replace("640", "\"abc\"");
+        let repair = Mutation::Style {
+            pointer: "/scenes/0/children/0".into(),
+            prop: "font-size".into(),
+            value: json!(64),
+        };
+        assert!(resolve_flush_at(&path, &broken, false, &[repair])
+            .unwrap()
+            .is_some());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn the_rebuild_resolves_relative_assets_from_the_file() {
+        let dir = std::env::temp_dir().join(format!("rm_opt_assets_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let doc = DOC.replace(
+            "{ \"type\": \"text\", \"content\": \"Hi\", \"style\": { \"font-size\": 48 } }",
+            "{ \"type\": \"image\", \"src\": \"pic.png\" }",
+        );
+        std::fs::write(dir.join("pic.png"), b"x").unwrap();
+        let path = dir.join("scenario.json");
+        std::fs::write(&path, &doc).unwrap();
+        let shared = model_for(&path);
+        let m = Mutation::Style {
+            pointer: "/scenes/0/children/0".into(),
+            prop: "opacity".into(),
+            value: json!(0.5),
+        };
+        apply_optimistic(&shared, &m).expect("applies");
+        let model = shared.lock().unwrap();
+        let src = model.scenario.views[0].scenes[0].children[0]["src"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(Path::new(&src).is_absolute(), "{src}");
+        assert!(src.ends_with("pic.png"), "{src}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_self_write_is_noted_before_the_write_and_cleared_when_it_fails() {
+        let slot: SelfWrites = Arc::new(Mutex::new(HashMap::new()));
+        let path = temp_json("noting", "old");
+        write_noting_self(&slot, &path, "new").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+        assert!(is_self_write(&slot, &path, "new"));
+        let _ = std::fs::remove_file(&path);
+
+        let missing = std::env::temp_dir()
+            .join(format!("rm_no_such_dir_{}", std::process::id()))
+            .join("a.json");
+        assert!(write_noting_self(&slot, &missing, "x").is_err());
+        assert!(!is_self_write(&slot, &missing, "x"));
     }
 }
