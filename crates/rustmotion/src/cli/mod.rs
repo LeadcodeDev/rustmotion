@@ -83,7 +83,7 @@ enum Commands {
         #[arg(long, value_enum)]
         output_format: Option<OutputFormat>,
 
-        /// Video codec (h264, h265, vp9, prores)
+        /// Video codec (h264, h264_10bit, h265, vp9, prores)
         #[arg(long)]
         codec: Option<String>,
 
@@ -289,7 +289,9 @@ enum Commands {
         #[arg(long)]
         report: Option<PathBuf>,
 
-        /// Auto-fix safe violations in place (clamp positions, set wrap=true).
+        /// Auto-fix safe violations in place: removes `white-space` on text that
+        /// cannot wrap, and sets `text-autofit: true` on `text`/`gradient_text`
+        /// whose content overflows its box. Viewport overflows stay unfixed.
         /// The original file is rewritten.
         #[arg(long)]
         fix: bool,
@@ -352,7 +354,7 @@ enum Commands {
         #[arg(long, default_value = "{index}.mp4")]
         name_template: String,
 
-        /// Video codec (h264, h265, vp9, prores)
+        /// Video codec (h264, h264_10bit, h265, vp9, prores)
         #[arg(long)]
         codec: Option<String>,
 
@@ -593,6 +595,41 @@ fn build_overrides(
     Ok(Some(map))
 }
 
+pub(crate) fn require_ffmpeg_for_options(
+    codec: &str,
+    container: &str,
+    transparent: bool,
+    crf: Option<u8>,
+    quiet: bool,
+) -> Result<()> {
+    let mut needs = Vec::new();
+    if !codec.eq_ignore_ascii_case("h264") {
+        needs.push(format!("--codec {codec}"));
+    }
+    if transparent {
+        needs.push("--transparent".to_string());
+    }
+    if !container.eq_ignore_ascii_case("mp4") {
+        needs.push(format!("the {container} container"));
+    }
+    if !needs.is_empty() {
+        return Err(RustmotionError::Generic(format!(
+            "ffmpeg was not found on PATH, and the bundled encoder only writes 8-bit H.264 into \
+             mp4. This render needs ffmpeg for: {}. Install ffmpeg, or drop those options.",
+            needs.join(", ")
+        )));
+    }
+    if let Some(value) = crf {
+        if !quiet {
+            eprintln!(
+                "Warning: --crf {value} is ignored: ffmpeg was not found on PATH and the bundled \
+                 encoder has no CRF control."
+            );
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_frame_range(
     scenario: ResolvedScenario,
@@ -645,6 +682,10 @@ fn render_frame_range(
         .unwrap_or(false);
 
     let codec_str = codec.as_deref().unwrap_or("h264");
+
+    if !ffmpeg_available {
+        require_ffmpeg_for_options(codec_str, fmt, transparent, crf, quiet)?;
+    }
 
     let mut cb = |p: rustmotion::encode::EncodeProgress| {
         if quiet {
@@ -1133,6 +1174,50 @@ fn uninstall_completions() -> Result<()> {
 
     eprintln!("Completions uninstalled. Restart your shell.");
     Ok(())
+}
+
+#[cfg(test)]
+mod ffmpeg_requirement_tests {
+    use super::require_ffmpeg_for_options;
+
+    #[test]
+    fn plain_h264_mp4_needs_no_ffmpeg() {
+        assert!(require_ffmpeg_for_options("h264", "mp4", false, None, true).is_ok());
+        assert!(require_ffmpeg_for_options("h264", "mp4", false, Some(20), true).is_ok());
+    }
+
+    #[test]
+    fn a_non_h264_codec_is_refused_by_name() {
+        for codec in ["h265", "h264_10bit", "vp9", "prores"] {
+            let err = require_ffmpeg_for_options(codec, "mp4", false, None, true).unwrap_err();
+            assert!(
+                err.to_string().contains(&format!("--codec {codec}")),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn transparency_is_refused_by_name() {
+        let err = require_ffmpeg_for_options("h264", "mp4", true, None, true).unwrap_err();
+        assert!(err.to_string().contains("--transparent"), "{err}");
+    }
+
+    #[test]
+    fn a_non_mp4_container_is_refused_by_name() {
+        let err = require_ffmpeg_for_options("h264", "webm", false, None, true).unwrap_err();
+        assert!(err.to_string().contains("webm"), "{err}");
+    }
+
+    #[test]
+    fn every_unsupported_option_is_named_together() {
+        let err = require_ffmpeg_for_options("vp9", "webm", true, None, true).unwrap_err();
+        let text = err.to_string();
+        assert!(
+            text.contains("--codec vp9") && text.contains("--transparent") && text.contains("webm"),
+            "{text}"
+        );
+    }
 }
 
 #[cfg(test)]
