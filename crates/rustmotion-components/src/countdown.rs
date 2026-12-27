@@ -134,13 +134,12 @@ impl From<CountdownRaw> for Countdown {
         let box_w = raw.digit_size * 0.75;
         let box_h = raw.digit_size * 1.2;
         if style.width.is_none() {
-            let w = countdown_total_width(
-                box_w,
-                raw.gap,
-                raw.show_hours,
-                raw.show_minutes,
-                raw.show_seconds,
-            );
+            let units = VisibleUnits {
+                hours: raw.show_hours,
+                minutes: raw.show_minutes,
+                seconds: raw.show_seconds,
+            };
+            let w = countdown_total_width(box_w, raw.gap, &units.digit_counts(raw.seconds));
             style.width = Some(CSize::Length(CLP::Px(w)));
         }
         if style.height.is_none() {
@@ -165,24 +164,62 @@ impl From<CountdownRaw> for Countdown {
     }
 }
 
-fn countdown_total_width(
-    box_w: f32,
-    gap: f32,
-    show_hours: bool,
-    show_minutes: bool,
-    show_seconds: bool,
-) -> f32 {
-    let visible = [show_hours, show_minutes, show_seconds]
-        .iter()
-        .filter(|v| **v)
-        .count() as f32;
-    if visible <= 0.0 {
-        return 0.0;
+const SECONDS_PER_HOUR: u64 = 3600;
+const SECONDS_PER_MINUTE: u64 = 60;
+const MIN_DIGITS_PER_UNIT: usize = 2;
+
+struct VisibleUnits {
+    hours: bool,
+    minutes: bool,
+    seconds: bool,
+}
+
+impl VisibleUnits {
+    fn split_carrying_hidden_units_down(&self, total_seconds: u64) -> Vec<u64> {
+        let mut rest = total_seconds;
+        let mut values = Vec::with_capacity(3);
+        if self.hours {
+            values.push(rest / SECONDS_PER_HOUR);
+            rest %= SECONDS_PER_HOUR;
+        }
+        if self.minutes {
+            values.push(rest / SECONDS_PER_MINUTE);
+            rest %= SECONDS_PER_MINUTE;
+        }
+        if self.seconds {
+            values.push(rest);
+        }
+        values
     }
+
+    fn digit_counts(&self, initial_seconds: f64) -> Vec<usize> {
+        let mut highest_rest = initial_seconds.max(0.0) as u64;
+        let mut highest_values = Vec::with_capacity(3);
+        if self.hours {
+            highest_values.push(highest_rest / SECONDS_PER_HOUR);
+            highest_rest = highest_rest.min(SECONDS_PER_HOUR - 1);
+        }
+        if self.minutes {
+            highest_values.push(highest_rest / SECONDS_PER_MINUTE);
+            highest_rest = highest_rest.min(SECONDS_PER_MINUTE - 1);
+        }
+        if self.seconds {
+            highest_values.push(highest_rest);
+        }
+        highest_values
+            .iter()
+            .map(|value| value.to_string().len().max(MIN_DIGITS_PER_UNIT))
+            .collect()
+    }
+}
+
+fn countdown_total_width(box_w: f32, gap: f32, digit_counts: &[usize]) -> f32 {
     let inner_gap = gap * 0.3;
-    let digit_pair_w = box_w * 2.0 + inner_gap;
-    let separators = (visible - 1.0).max(0.0);
-    digit_pair_w * visible + gap * separators
+    let groups: f32 = digit_counts
+        .iter()
+        .map(|&digits| box_w * digits as f32 + inner_gap * digits.saturating_sub(1) as f32)
+        .sum();
+    groups + gap * digit_counts.len().saturating_sub(1) as f32
 }
 
 rustmotion_core::impl_traits!(Countdown {
@@ -192,6 +229,35 @@ rustmotion_core::impl_traits!(Countdown {
 });
 
 impl Countdown {
+    fn visible_units(&self) -> VisibleUnits {
+        VisibleUnits {
+            hours: self.show_hours,
+            minutes: self.show_minutes,
+            seconds: self.show_seconds,
+        }
+    }
+
+    pub(crate) fn natural_width(&self) -> f32 {
+        let (box_w, _) = self.digit_box_size();
+        countdown_total_width(
+            box_w,
+            self.gap,
+            &self.visible_units().digit_counts(self.seconds),
+        )
+    }
+
+    fn displayed_groups(&self, time: f64) -> Vec<String> {
+        let elapsed = (time - self.timing.start_at.unwrap_or(0.0)).max(0.0);
+        let remaining = (self.seconds - elapsed).max(0.0) as u64;
+        let units = self.visible_units();
+        units
+            .split_carrying_hidden_units_down(remaining)
+            .into_iter()
+            .zip(units.digit_counts(self.seconds))
+            .map(|(value, digits)| format!("{value:0digits$}"))
+            .collect()
+    }
+
     fn digit_box_size(&self) -> (f32, f32) {
         let box_w = self.digit_size * 0.75;
         let box_h = self.digit_size * 1.2;
@@ -277,12 +343,6 @@ impl Countdown {
 
 impl Countdown {
     fn paint(&self, canvas: &Canvas, layout: &BoxLayout, time: f64) {
-        let remaining = (self.seconds - time).max(0.0);
-        let total_secs = remaining as u64;
-        let hours = total_secs / 3600;
-        let minutes = (total_secs % 3600) / 60;
-        let secs = total_secs % 60;
-
         let font_size = self.digit_size * 0.6;
         let font_style = skia_safe::FontStyle::bold();
         let Ok(typeface) = typeface_with_fallback("Inter", font_style) else {
@@ -306,46 +366,17 @@ impl Countdown {
         let cursor_y = 0.0_f32;
 
         let inner_gap = self.gap * 0.3;
-        let mut need_separator = false;
-
-        if self.show_hours {
-            if need_separator {
-                let sep_w = self.draw_separator(canvas, cursor_x, cursor_y, &font, &emoji_font);
-                cursor_x += sep_w;
+        for (index, group) in self.displayed_groups(time).iter().enumerate() {
+            if index > 0 {
+                cursor_x += self.draw_separator(canvas, cursor_x, cursor_y, &font, &emoji_font);
             }
-            let h_str = format!("{:02}", hours);
-            let chars: Vec<char> = h_str.chars().collect();
-            self.draw_digit_box(canvas, cursor_x, cursor_y, chars[0], &font, &emoji_font);
-            cursor_x += box_w + inner_gap;
-            self.draw_digit_box(canvas, cursor_x, cursor_y, chars[1], &font, &emoji_font);
-            cursor_x += box_w;
-            need_separator = true;
-        }
-
-        if self.show_minutes {
-            if need_separator {
-                let sep_w = self.draw_separator(canvas, cursor_x, cursor_y, &font, &emoji_font);
-                cursor_x += sep_w;
+            for (position, digit) in group.chars().enumerate() {
+                if position > 0 {
+                    cursor_x += inner_gap;
+                }
+                self.draw_digit_box(canvas, cursor_x, cursor_y, digit, &font, &emoji_font);
+                cursor_x += box_w;
             }
-            let m_str = format!("{:02}", minutes);
-            let chars: Vec<char> = m_str.chars().collect();
-            self.draw_digit_box(canvas, cursor_x, cursor_y, chars[0], &font, &emoji_font);
-            cursor_x += box_w + inner_gap;
-            self.draw_digit_box(canvas, cursor_x, cursor_y, chars[1], &font, &emoji_font);
-            cursor_x += box_w;
-            need_separator = true;
-        }
-
-        if self.show_seconds {
-            if need_separator {
-                let sep_w = self.draw_separator(canvas, cursor_x, cursor_y, &font, &emoji_font);
-                cursor_x += sep_w;
-            }
-            let s_str = format!("{:02}", secs);
-            let chars: Vec<char> = s_str.chars().collect();
-            self.draw_digit_box(canvas, cursor_x, cursor_y, chars[0], &font, &emoji_font);
-            cursor_x += box_w + inner_gap;
-            self.draw_digit_box(canvas, cursor_x, cursor_y, chars[1], &font, &emoji_font);
         }
 
         canvas.restore();
@@ -386,7 +417,7 @@ mod tests {
         let gap = default_gap();
         let inner_gap = gap * 0.3;
         let by_hand = (box_w * 2.0 + inner_gap) * 2.0 + gap;
-        let got = countdown_total_width(box_w, gap, false, true, true);
+        let got = countdown_total_width(box_w, gap, &[2, 2]);
         assert!(
             (got - by_hand).abs() < 0.001,
             "formula drift: got {got}, hand-computed {by_hand}"
@@ -396,7 +427,7 @@ mod tests {
     #[test]
     fn style_width_matches_the_shared_formula() {
         let c = parse(r#"{"type":"countdown","show_hours":false,"digit_size":56}"#);
-        let expected = countdown_total_width(56.0 * 0.75, c.gap, false, true, true);
+        let expected = countdown_total_width(56.0 * 0.75, c.gap, &[2, 2]);
         assert!((px_width(&c) - expected).abs() < 0.001);
     }
 
@@ -408,6 +439,34 @@ mod tests {
 
     #[test]
     fn no_visible_groups_is_zero_not_negative() {
-        assert_eq!(countdown_total_width(42.0, 12.0, false, false, false), 0.0);
+        assert_eq!(countdown_total_width(42.0, 12.0, &[]), 0.0);
+    }
+
+    #[test]
+    fn a_hidden_unit_is_carried_into_the_next_visible_one() {
+        let c = parse(r#"{"type":"countdown","seconds":5400,"show_hours":false}"#);
+        assert_eq!(c.displayed_groups(0.0), ["90", "00"]);
+        let c =
+            parse(r#"{"type":"countdown","seconds":5400,"show_hours":false,"show_minutes":false}"#);
+        assert_eq!(c.displayed_groups(1.0), ["5399"]);
+        let c = parse(r#"{"type":"countdown","seconds":5400,"show_minutes":false}"#);
+        assert_eq!(c.displayed_groups(0.0), ["01", "1800"]);
+    }
+
+    #[test]
+    fn more_than_99_hours_keep_every_digit_and_the_box_makes_room() {
+        let c = parse(r#"{"type":"countdown","seconds":360000}"#);
+        assert_eq!(c.displayed_groups(0.0), ["100", "00", "00"]);
+        assert_eq!(c.displayed_groups(1.0), ["099", "59", "59"]);
+        let two_digits = parse(r#"{"type":"countdown","seconds":3600}"#);
+        assert!(px_width(&c) > px_width(&two_digits));
+    }
+
+    #[test]
+    fn the_count_starts_at_start_at_not_at_the_scene_start() {
+        let c = parse(r#"{"type":"countdown","seconds":10,"start_at":2.0}"#);
+        assert_eq!(c.displayed_groups(1.0), ["00", "00", "10"]);
+        assert_eq!(c.displayed_groups(2.0), ["00", "00", "10"]);
+        assert_eq!(c.displayed_groups(5.0), ["00", "00", "07"]);
     }
 }

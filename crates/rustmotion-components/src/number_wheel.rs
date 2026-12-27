@@ -115,7 +115,9 @@ impl NumberWheel {
     }
 
     pub(crate) fn reel_position(&self, column: usize, target: u32, time: f64) -> f32 {
-        let start = self.delay + column as f64 * self.stagger_per_column;
+        let start = self.timing.start_at.unwrap_or(0.0)
+            + self.delay
+            + column as f64 * self.stagger_per_column;
         let raw = if self.duration <= 0.0 {
             1.0
         } else {
@@ -444,6 +446,14 @@ mod tests {
             0.0,
             "before its delay a reel shows 0, it does not preview the answer"
         );
+    }
+
+    #[test]
+    fn a_reel_starts_moving_at_start_at_not_at_the_scene_start() {
+        let w = wheel(serde_json::json!({ "value": "4", "duration": 1.0, "start_at": 3.0 }));
+        assert_eq!(w.reel_position(0, 4, 3.0), 0.0);
+        assert!(w.reel_position(0, 4, 3.5) > 0.0);
+        assert_eq!(w.reel_position(0, 4, 4.0), 14.0);
     }
 
     #[test]
