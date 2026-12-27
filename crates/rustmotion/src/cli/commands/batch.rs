@@ -2,7 +2,8 @@ use rustmotion::error::{Result, RustmotionError};
 use rustmotion::loader::load_input_with_vars;
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 use crate::cli::commands::render::cmd_render;
 use crate::cli::commands::validation::{self, ValidationSource};
@@ -80,6 +81,14 @@ fn reject_escaping_name(name: &str) -> std::result::Result<(), String> {
     Ok(())
 }
 
+fn collision_key(path: &Path) -> String {
+    path.components()
+        .filter(|c| !matches!(c, Component::CurDir))
+        .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 fn preflight(
     template_path: &Path,
     data_path: &Path,
@@ -93,6 +102,7 @@ fn preflight(
 
     let mut rows: Vec<BatchRow> = Vec::new();
     let mut preflight_errors: Vec<String> = Vec::new();
+    let mut claimed_outputs: HashMap<String, usize> = HashMap::new();
 
     for (index, line) in jsonl.lines().enumerate() {
         let trimmed = line.trim();
@@ -129,6 +139,16 @@ fn preflight(
             continue;
         }
         let output_path = output_dir.join(&name);
+        if let Some(first_line) = claimed_outputs.get(&collision_key(&output_path)) {
+            preflight_errors.push(format!(
+                "line {}: output '{}' collides with line {} (same path, compared case-insensitively)",
+                index + 1,
+                name,
+                first_line
+            ));
+            continue;
+        }
+        claimed_outputs.insert(collision_key(&output_path), index + 1);
 
         let loaded = match validation::load_with_vars(
             ValidationSource::File(template_path),
@@ -199,104 +219,23 @@ pub fn cmd_batch(
         );
     }
 
-    let failures: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-    let mut success_count = 0usize;
-
-    if jobs <= 1 {
-        for row in rows {
-            match render_row(
-                template_path,
-                &row,
-                codec.as_deref(),
-                crf,
-                format.as_deref(),
-                transparent,
-                quiet,
-            ) {
-                Ok(()) => {
-                    success_count += 1;
-                    if !quiet {
-                        eprintln!(
-                            "[{}/{}] {}",
-                            success_count,
-                            total,
-                            row.output_path.display()
-                        );
-                    }
-                }
-                Err(e) => {
-                    failures
-                        .lock()
-                        .unwrap()
-                        .push(format!("item {}: {}", row.index + 1, e));
-                }
-            }
-        }
+    let render = |row: &BatchRow| {
+        render_row(
+            template_path,
+            row,
+            codec.as_deref(),
+            crf,
+            format.as_deref(),
+            transparent,
+            quiet,
+        )
+    };
+    let (success_count, failure_list) = if jobs <= 1 {
+        render_in_order(&rows, render, quiet)
     } else {
-        let rows = Arc::new(Mutex::new(rows.into_iter()));
-        let codec = Arc::new(codec);
-        let format = Arc::new(format);
-        let failures = Arc::clone(&failures);
-        let success_arc: Arc<Mutex<usize>> = Arc::new(Mutex::new(0));
-        let template_path = Arc::new(template_path.to_path_buf());
+        render_in_parallel(&rows, jobs, render, quiet)
+    };
 
-        let handles: Vec<_> = (0..jobs)
-            .map(|_| {
-                let rows = Arc::clone(&rows);
-                let codec = Arc::clone(&codec);
-                let format = Arc::clone(&format);
-                let failures = Arc::clone(&failures);
-                let success_arc = Arc::clone(&success_arc);
-                let template_path = Arc::clone(&template_path);
-
-                std::thread::spawn(move || loop {
-                    let row = {
-                        let mut guard = rows.lock().unwrap();
-                        guard.next()
-                    };
-                    let row = match row {
-                        Some(r) => r,
-                        None => break,
-                    };
-                    match render_row(
-                        &template_path,
-                        &row,
-                        codec.as_deref(),
-                        crf,
-                        format.as_deref(),
-                        transparent,
-                        quiet,
-                    ) {
-                        Ok(()) => {
-                            let mut s = success_arc.lock().unwrap();
-                            *s += 1;
-                            if !quiet {
-                                eprintln!("[ok] {}", row.output_path.display());
-                            }
-                        }
-                        Err(e) => {
-                            failures
-                                .lock()
-                                .unwrap()
-                                .push(format!("item {}: {}", row.index + 1, e));
-                        }
-                    }
-                })
-            })
-            .collect();
-
-        for h in handles {
-            if let Err(payload) = h.join() {
-                failures.lock().unwrap().push(format!(
-                    "worker thread panicked: {}",
-                    panic_message(&payload)
-                ));
-            }
-        }
-        success_count = *success_arc.lock().unwrap();
-    }
-
-    let failure_list = failures.lock().unwrap().clone();
     let fail_count = failure_list.len();
 
     if success_count + fail_count != total {
@@ -320,6 +259,81 @@ pub fn cmd_batch(
     }
 
     Ok(())
+}
+
+fn render_in_order(
+    rows: &[BatchRow],
+    render: impl Fn(&BatchRow) -> Result<()>,
+    quiet: bool,
+) -> (usize, Vec<String>) {
+    let mut success_count = 0usize;
+    let mut failures = Vec::new();
+    for row in rows {
+        match render(row) {
+            Ok(()) => {
+                success_count += 1;
+                if !quiet {
+                    eprintln!(
+                        "[{}/{}] {}",
+                        success_count,
+                        rows.len(),
+                        row.output_path.display()
+                    );
+                }
+            }
+            Err(e) => failures.push(format!("item {}: {}", row.index + 1, e)),
+        }
+    }
+    (success_count, failures)
+}
+
+fn render_in_parallel(
+    rows: &[BatchRow],
+    jobs: usize,
+    render: impl Fn(&BatchRow) -> Result<()> + Sync,
+    quiet: bool,
+) -> (usize, Vec<String>) {
+    let next_row = AtomicUsize::new(0);
+    let success_count = AtomicUsize::new(0);
+    let failures: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let record_failure = |message: String| {
+        failures
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(message);
+    };
+
+    std::thread::scope(|scope| {
+        let work = || {
+            while let Some(row) = rows.get(next_row.fetch_add(1, Ordering::Relaxed)) {
+                match render(row) {
+                    Ok(()) => {
+                        success_count.fetch_add(1, Ordering::Relaxed);
+                        if !quiet {
+                            eprintln!("[ok] {}", row.output_path.display());
+                        }
+                    }
+                    Err(e) => record_failure(format!("item {}: {}", row.index + 1, e)),
+                }
+            }
+        };
+        let workers: Vec<_> = (0..jobs).map(|_| scope.spawn(work)).collect();
+        for worker in workers {
+            if let Err(payload) = worker.join() {
+                record_failure(format!(
+                    "worker thread panicked: {}",
+                    panic_message(payload.as_ref())
+                ));
+            }
+        }
+    });
+
+    (
+        success_count.into_inner(),
+        failures
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner),
+    )
 }
 
 fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
@@ -590,6 +604,48 @@ mod batch_integration_tests {
         let _ = std::fs::remove_dir_all(&out_dir);
     }
 
+    fn preflight_error_for(names: &[&str], suffix: &str) -> String {
+        let template = write_json(&minimal_template("name"), suffix);
+        let lines: Vec<serde_json::Value> = names
+            .iter()
+            .map(|n| serde_json::json!({ "name": n }))
+            .collect();
+        let data = write_jsonl(&lines, suffix);
+        let out_dir =
+            std::env::temp_dir().join(format!("rm_batch_{}_{}", suffix, std::process::id()));
+        let err = preflight(&template, &data, &out_dir, "{name}")
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        let _ = std::fs::remove_file(&template);
+        let _ = std::fs::remove_file(&data);
+        err
+    }
+
+    #[test]
+    fn preflight_refuses_two_rows_with_the_same_output_and_names_both_lines() {
+        let err = preflight_error_for(&["a.mp4", "b.mp4", "a.mp4"], "collide_exact");
+        assert!(err.contains("line 3") && err.contains("line 1"), "{err}");
+    }
+
+    #[test]
+    fn preflight_compares_outputs_case_insensitively() {
+        let err = preflight_error_for(&["Clip.mp4", "clip.MP4"], "collide_case");
+        assert!(err.contains("line 2") && err.contains("line 1"), "{err}");
+    }
+
+    #[test]
+    fn preflight_treats_a_leading_dot_slash_as_the_same_path() {
+        let err = preflight_error_for(&["a.mp4", "./a.mp4"], "collide_dot");
+        assert!(err.contains("line 2") && err.contains("line 1"), "{err}");
+    }
+
+    #[test]
+    fn preflight_accepts_distinct_outputs() {
+        let err = preflight_error_for(&["a.mp4", "b.mp4", "sub/a.mp4"], "collide_none");
+        assert_eq!(err, "");
+    }
+
     #[test]
     fn batch_rejects_name_that_escapes_output_dir_via_parent_dir() {
         let template = write_json(&minimal_template("name"), "tmpl_escape_dotdot");
@@ -761,101 +817,26 @@ mod batch_integration_tests {
         let _ = std::fs::remove_dir_all(&out_dir);
     }
 
-    struct NoFfmpegPathGuard {
-        original: Option<std::ffi::OsString>,
-        _permit: std::sync::MutexGuard<'static, ()>,
-    }
-
-    static PATH_MUTATION_LOCK: Mutex<()> = Mutex::new(());
-
-    impl NoFfmpegPathGuard {
-        fn install() -> Self {
-            let permit = PATH_MUTATION_LOCK
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let original = std::env::var_os("PATH");
-            unsafe { std::env::set_var("PATH", "/usr/bin:/bin") };
-            Self {
-                original,
-                _permit: permit,
-            }
-        }
-    }
-
-    impl Drop for NoFfmpegPathGuard {
-        fn drop(&mut self) {
-            unsafe {
-                match &self.original {
-                    Some(v) => std::env::set_var("PATH", v),
-                    None => std::env::remove_var("PATH"),
-                }
-            }
-        }
-    }
-
     #[test]
-    fn batch_parallel_worker_panic_is_reported_as_failure_not_silent_success() {
-        let template = write_json(
-            &serde_json::json!({
-                "video": { "width": 70000, "height": 70000, "fps": 1 },
-                "scenes": [{ "duration": 1.0, "children": [] }]
-            }),
-            "tmpl_overflow_dims",
-        );
-        let data = write_jsonl(
-            &[serde_json::json!({}), serde_json::json!({})],
-            "overflow_dims",
-        );
-        let out_dir =
-            std::env::temp_dir().join(format!("rm_batch_out_overflowdims_{}", std::process::id()));
-        std::fs::create_dir_all(&out_dir).unwrap();
+    fn a_panicking_worker_is_reported_as_a_failure_not_a_silent_success() {
+        let rows: Vec<BatchRow> = (0..2)
+            .map(|index| BatchRow {
+                index,
+                overrides: HashMap::new(),
+                output_path: PathBuf::from(format!("{index}.mp4")),
+            })
+            .collect();
 
-        let _no_ffmpeg = NoFfmpegPathGuard::install();
+        let (succeeded, failures) =
+            render_in_parallel(&rows, 2, |_| panic!("encoder exploded"), true);
 
-        let (tx, rx) = std::sync::mpsc::channel();
-        let t_template = template.clone();
-        let t_data = data.clone();
-        let t_out_dir = out_dir.clone();
-        let worker = std::thread::spawn(move || {
-            let result = cmd_batch(
-                &t_template,
-                &t_data,
-                &t_out_dir,
-                "{index}.mp4",
-                None,
-                None,
-                None,
-                false,
-                2,
-                true,
-            );
-            let _ = tx.send(result);
-        });
-
-        let result = match rx.recv_timeout(std::time::Duration::from_secs(30)) {
-            Ok(r) => {
-                worker
-                    .join()
-                    .expect("outer worker thread must not itself panic");
-                r
-            }
-            Err(_) => {
-                panic!("cmd_batch did not return within 30s — possible deadlock in the join/accounting fix")
-            }
-        };
-
+        assert_eq!(succeeded, 0);
+        assert_eq!(failures.len(), rows.len(), "{failures:?}");
         assert!(
-            result.is_err(),
-            "a batch where every worker panicked must not report success"
+            failures
+                .iter()
+                .all(|f| f.contains("panicked") && f.contains("encoder exploded")),
+            "{failures:?}"
         );
-        let msg = result.unwrap_err().to_string();
-        assert!(
-            msg.to_lowercase().contains("panic"),
-            "the failure must surface the panic, not just an opaque render failure: {msg}"
-        );
-
-        let _ = std::fs::remove_file(&template);
-        let _ = std::fs::remove_file(&data);
-        let _ = std::fs::remove_dir_all(&out_dir);
     }
 }
