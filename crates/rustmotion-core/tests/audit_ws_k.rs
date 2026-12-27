@@ -37,8 +37,16 @@ fn count_component_variants(lib_rs: &str) -> usize {
     let body = &rest[..end];
     body.lines()
         .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .filter(|line| line.starts_with(|c: char| c.is_ascii_uppercase()))
         .count()
+}
+
+#[test]
+fn a_multi_line_attribute_is_not_counted_as_variants() {
+    let source =
+        "pub enum Component {\n    Text(Text),\n    #[serde(\n        rename = \"div\",\n        \
+                  alias = \"card\"\n    )]\n    Container(ContainerComponent),\n}\n";
+    assert_eq!(count_component_variants(source), 2);
 }
 
 #[test]
