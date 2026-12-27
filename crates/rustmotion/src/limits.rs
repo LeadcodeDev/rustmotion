@@ -45,7 +45,7 @@ pub fn check_resolved_limits(scenario: &ResolvedScenario) -> Result<()> {
     if total_frames > MAX_TOTAL_FRAMES {
         return Err(refuse(
             "total frames (sum of scene duration * fps)",
-            total_frames,
+            format!("{total_frames:.3e}"),
             format!("{MAX_TOTAL_FRAMES:.0}"),
         ));
     }

@@ -126,6 +126,15 @@ pub enum ScoreError {
          check 'every'/'from'/'to' for a runaway repeat"
     )]
     TooManyHits { voice: String, limit: usize },
+    #[error("the score would produce more than {limit} hits in total")]
+    TooManyHitsInTotal { limit: usize },
+    #[error("a synthesised score is limited to {limit}s, this scenario lasts {duration}s")]
+    TooLong { duration: f64, limit: f64 },
+    #[error(
+        "the score is too dense to synthesise: at voice '{voice}' it needs more than {limit} \
+         mixed samples — shorten its envelope or trigger it less often"
+    )]
+    TooDense { voice: String, limit: usize },
     #[error("score event for voice '{voice}': {source}")]
     Time {
         voice: String,
@@ -135,6 +144,8 @@ pub enum ScoreError {
 }
 
 const MAX_HITS_PER_EVENT: usize = 100_000;
+
+const MAX_HITS_IN_TOTAL: usize = 1_000_000;
 
 impl Score {
     pub fn is_empty(&self) -> bool {
@@ -147,11 +158,18 @@ impl Score {
         scenario_duration: f64,
     ) -> Result<HashMap<String, Vec<f64>>, ScoreError> {
         let mut hits: HashMap<String, Vec<f64>> = HashMap::new();
+        let mut total_hits = 0usize;
         for event in &self.score {
             if !self.voices.contains_key(&event.voice) {
                 return Err(ScoreError::UnknownVoice(event.voice.clone()));
             }
             let times = resolve_event_hits(event, ctx, scenario_duration)?;
+            total_hits += times.len();
+            if total_hits > MAX_HITS_IN_TOTAL {
+                return Err(ScoreError::TooManyHitsInTotal {
+                    limit: MAX_HITS_IN_TOTAL,
+                });
+            }
             hits.entry(event.voice.clone()).or_default().extend(times);
         }
         Ok(hits)
