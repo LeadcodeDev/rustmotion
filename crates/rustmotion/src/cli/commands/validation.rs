@@ -1,6 +1,5 @@
 use rustmotion::engine;
 use rustmotion::error::{Result, RustmotionError};
-use rustmotion::expand;
 use rustmotion::include::IncludeSource;
 use rustmotion::schema::{ResolvedScenario, Scenario};
 use rustmotion::variables;
@@ -110,13 +109,8 @@ pub fn load_with_vars(
         .as_ref()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| "<inline>".to_string());
-    variables::apply_variables(&mut json_value, overrides, &label)?;
-    expand::expand_directives(&mut json_value, &label)?;
-    rustmotion::loader::fold_static_expressions(&mut json_value, &label)?;
-
-    if let Some(dir) = source_path.as_ref().and_then(|p| p.parent()) {
-        rustmotion::assets::rebase_relative_paths(&mut json_value, dir);
-    }
+    let base_dir = source_path.as_ref().and_then(|p| p.parent());
+    rustmotion::loader::resolve_document(&mut json_value, overrides, &label, base_dir)?;
 
     let scenario: Scenario = serde_json::from_value(json_value.clone())?;
     let resolved =

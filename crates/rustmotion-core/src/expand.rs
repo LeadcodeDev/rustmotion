@@ -9,7 +9,15 @@ use crate::variables::substitute;
 
 const MAX_EXPANSION_DEPTH: u32 = 64;
 
-const MAX_EXPANSION_NODES: u64 = 2_000_000;
+const MAX_EXPANSION_NODES: u64 = 150_000;
+
+const STRING_BYTES_PER_NODE: u64 = 1_024;
+
+const MAX_EXPANDED_NESTING: u32 = 128;
+
+const SCENE_NESTING_IN_SCENES_ARRAY: u32 = 3;
+
+const SCENE_NESTING_IN_COMPOSITION: u32 = 5;
 
 const MAX_FOR_EACH_ITEMS: usize = 100_000;
 
@@ -121,6 +129,7 @@ pub fn expand_directives(value: &mut Value, file_label: &str) -> Result<()> {
                 &scene_path,
                 &mut stack,
                 0,
+                SCENE_NESTING_IN_SCENES_ARRAY,
                 &mut budget,
             )?;
             out.push(scene);
@@ -144,6 +153,7 @@ pub fn expand_directives(value: &mut Value, file_label: &str) -> Result<()> {
                             &scene_path,
                             &mut stack,
                             0,
+                            SCENE_NESTING_IN_COMPOSITION,
                             &mut budget,
                         )?;
                         out.push(scene);
@@ -215,6 +225,7 @@ fn extract_component_definitions(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn walk_children(
     value: &mut Value,
     defs: &HashMap<String, ComponentDefinition>,
@@ -222,8 +233,12 @@ fn walk_children(
     location: &str,
     stack: &mut Vec<String>,
     depth: u32,
+    nesting: u32,
     budget: &mut u64,
 ) -> Result<()> {
+    if matches!(value, Value::Object(_) | Value::Array(_)) {
+        ensure_nesting_within_limit(nesting, file_label, location)?;
+    }
     match value {
         Value::Object(map) => {
             if matches!(map.get("children"), Some(Value::Array(_))) {
@@ -232,7 +247,14 @@ fn walk_children(
                     for (i, entry) in arr.into_iter().enumerate() {
                         let entry_loc = format!("{location}.children[{i}]");
                         expanded.extend(resolve_entry(
-                            entry, defs, file_label, &entry_loc, stack, depth, budget,
+                            entry,
+                            defs,
+                            file_label,
+                            &entry_loc,
+                            stack,
+                            depth,
+                            nesting + 2,
+                            budget,
                         )?);
                     }
                     map.insert("children".to_string(), Value::Array(expanded));
@@ -242,12 +264,30 @@ fn walk_children(
                 if k == "children" {
                     continue;
                 }
-                walk_children(v, defs, file_label, location, stack, depth, budget)?;
+                walk_children(
+                    v,
+                    defs,
+                    file_label,
+                    location,
+                    stack,
+                    depth,
+                    nesting + 1,
+                    budget,
+                )?;
             }
         }
         Value::Array(arr) => {
             for v in arr.iter_mut() {
-                walk_children(v, defs, file_label, location, stack, depth, budget)?;
+                walk_children(
+                    v,
+                    defs,
+                    file_label,
+                    location,
+                    stack,
+                    depth,
+                    nesting + 1,
+                    budget,
+                )?;
             }
         }
         _ => {}
@@ -255,6 +295,37 @@ fn walk_children(
     Ok(())
 }
 
+fn ensure_nesting_within_limit(nesting: u32, file_label: &str, location: &str) -> Result<()> {
+    if nesting > MAX_EXPANDED_NESTING {
+        return Err(RustmotionError::Generic(format!(
+            "expanded tree nesting exceeds {MAX_EXPANDED_NESTING} levels at \
+             '{file_label}: {location}' — flatten the component/for-each templates"
+        )));
+    }
+    Ok(())
+}
+
+fn expansion_cost(root: &Value) -> u64 {
+    let mut pending = vec![root];
+    let mut total = 0u64;
+    while let Some(value) = pending.pop() {
+        match value {
+            Value::Object(map) => {
+                total += 1;
+                pending.extend(map.values());
+            }
+            Value::Array(items) => {
+                total += 1;
+                pending.extend(items.iter());
+            }
+            Value::String(text) => total += text.len() as u64 / STRING_BYTES_PER_NODE,
+            _ => {}
+        }
+    }
+    total
+}
+
+#[allow(clippy::too_many_arguments)]
 fn resolve_entry(
     entry: Value,
     defs: &HashMap<String, ComponentDefinition>,
@@ -262,6 +333,7 @@ fn resolve_entry(
     location: &str,
     stack: &mut Vec<String>,
     depth: u32,
+    nesting: u32,
     budget: &mut u64,
 ) -> Result<Vec<Value>> {
     if depth > MAX_EXPANSION_DEPTH {
@@ -282,6 +354,7 @@ fn resolve_entry(
                 &frag_loc,
                 stack,
                 depth + 1,
+                nesting,
                 budget,
             )?);
         }
@@ -300,6 +373,7 @@ fn resolve_entry(
                 &iter_loc,
                 stack,
                 depth + 1,
+                nesting,
                 budget,
             )?);
         }
@@ -307,7 +381,7 @@ fn resolve_entry(
     }
 
     if is_use(&entry) {
-        let (name, node) = expand_use_directive(entry, defs, file_label, location)?;
+        let (name, node) = expand_use_directive(entry, defs, file_label, location, budget)?;
         if stack.contains(&name) {
             let mut chain = stack.clone();
             chain.push(name);
@@ -317,13 +391,24 @@ fn resolve_entry(
             });
         }
         stack.push(name);
-        let result = resolve_entry(node, defs, file_label, location, stack, depth + 1, budget);
+        let result = resolve_entry(
+            node,
+            defs,
+            file_label,
+            location,
+            stack,
+            depth + 1,
+            nesting,
+            budget,
+        );
         stack.pop();
         return result;
     }
 
     let mut node = entry;
-    walk_children(&mut node, defs, file_label, location, stack, depth, budget)?;
+    walk_children(
+        &mut node, defs, file_label, location, stack, depth, nesting, budget,
+    )?;
     Ok(vec![node])
 }
 
@@ -356,7 +441,7 @@ fn expand_for_each_directive(
             items.len()
         )));
     }
-    consume_node_budget(budget, items.len() as u64, file_label, location)?;
+    let template_nodes = expansion_cost(&directive.template).max(1);
 
     let count = items.len();
     let mut out = Vec::with_capacity(count);
@@ -380,8 +465,11 @@ fn expand_for_each_directive(
             .entry("count".to_string())
             .or_insert_with(|| Value::from(count));
 
+        consume_node_budget(budget, template_nodes, file_label, location)?;
         let mut node = directive.template.clone();
         substitute(&mut node, &bindings, file_label)?;
+        let grown_by = expansion_cost(&node).saturating_sub(template_nodes);
+        consume_node_budget(budget, grown_by, file_label, location)?;
         out.push(node);
     }
     Ok(out)
@@ -392,6 +480,7 @@ fn expand_use_directive(
     defs: &HashMap<String, ComponentDefinition>,
     file_label: &str,
     location: &str,
+    budget: &mut u64,
 ) -> Result<(String, Value)> {
     let directive: UseDirective =
         serde_json::from_value(entry).map_err(|e| RustmotionError::UseDirectiveInvalid {
@@ -437,8 +526,12 @@ fn expand_use_directive(
         }
     }
 
+    let template_nodes = expansion_cost(&def.template).max(1);
+    consume_node_budget(budget, template_nodes, file_label, location)?;
     let mut node = def.template.clone();
     substitute(&mut node, &bindings, file_label)?;
+    let grown_by = expansion_cost(&node).saturating_sub(template_nodes);
+    consume_node_budget(budget, grown_by, file_label, location)?;
     Ok((directive.use_name.clone(), node))
 }
 
@@ -989,5 +1082,59 @@ mod tests {
              hand-written equivalent — this is the only proof that factoring changes nothing about \
              what gets rendered"
         );
+    }
+
+    #[test]
+    fn a_use_chain_that_doubles_per_level_hits_the_node_budget() {
+        let mut components = serde_json::Map::new();
+        for level in 0..30 {
+            let template = json!({ "type": "div", "children": [
+                { "use": format!("c{}", level + 1) },
+                { "use": format!("c{}", level + 1) }
+            ]});
+            components.insert(
+                format!("c{level}"),
+                json!({ "params": {}, "template": template }),
+            );
+        }
+        components.insert(
+            "c30".to_string(),
+            json!({ "params": {}, "template": { "type": "text", "content": "x" } }),
+        );
+        let err = expand(json!({
+            "components": components,
+            "scenes": [{ "duration": 1.0, "children": [{ "use": "c0" }] }]
+        }))
+        .expect_err("exponential expansion must stop");
+        assert!(err.to_string().contains("budget"), "{err}");
+    }
+
+    #[test]
+    fn repeating_a_huge_string_hits_the_node_budget() {
+        let items: Vec<Value> = (0..1_000).map(Value::from).collect();
+        let err = expand(json!({
+            "scenes": [{ "duration": 1.0, "children": [{
+                "for-each": items,
+                "template": { "type": "text", "content": "x".repeat(1024 * 1024) }
+            }] }]
+        }))
+        .expect_err("a gigabyte of repeated text must stop");
+        assert!(err.to_string().contains("budget"), "{err}");
+    }
+
+    #[test]
+    fn expanded_nesting_past_the_limit_names_the_file_and_location() {
+        let mut node = json!({ "type": "text", "content": "x" });
+        for _ in 0..70 {
+            node = json!({ "type": "div", "children": [node] });
+        }
+        let mut doc = json!({
+            "scenes": [{ "duration": 1.0, "children": [node] }]
+        });
+        let err = expand_directives(&mut doc, "deep.json").expect_err("too deep");
+        let message = err.to_string();
+        assert!(message.contains("nesting"), "{message}");
+        assert!(message.contains("deep.json"), "{message}");
+        assert!(message.contains("scenes[0]"), "{message}");
     }
 }

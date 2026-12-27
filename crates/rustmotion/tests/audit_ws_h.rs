@@ -24,14 +24,18 @@ fn remote_include_is_denied_by_default() {
 }
 
 #[test]
-fn remote_include_denial_names_the_opt_in() {
+fn remote_include_denial_names_a_way_forward_that_exists() {
     let scenario = scenario_with_remote_include("https://example.invalid/scenario.json");
     let err =
         resolve_includes_with_policy(scenario, &IncludeSource::Inline, RemoteIncludePolicy::Deny)
             .expect_err("Deny must refuse the same way the default does");
     assert!(
-        err.to_string().contains("--allow-remote-include"),
-        "the error should name the flag that opts in, for a CLI to surface: {err}"
+        err.to_string().contains("include it by its local path"),
+        "the error should name something the reader can do: {err}"
+    );
+    assert!(
+        !err.to_string().contains("--allow-remote-include"),
+        "no command accepts that flag: {err}"
     );
 }
 

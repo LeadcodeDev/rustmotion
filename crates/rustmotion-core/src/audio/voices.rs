@@ -98,11 +98,11 @@ impl Voice {
         }
     }
 
-    pub fn render_grain(&self, sample_rate: u32) -> Vec<f32> {
+    pub fn render_grain(&self, sample_rate: u32, max_samples: usize) -> Vec<f32> {
         let envelope = self.envelope();
         let sr = sample_rate as f32;
         let total = envelope.total_duration().max(1.0 / sr);
-        let n = (total * sr).ceil() as usize;
+        let n = ((total * sr).ceil() as usize).min(max_samples);
 
         let mut filter = self.filter.map(|f| {
             (
@@ -191,7 +191,7 @@ mod tests {
 
     #[test]
     fn kick_grain_starts_and_ends_at_silence_and_is_within_range() {
-        let grain = kick().render_grain(48_000);
+        let grain = kick().render_grain(48_000, usize::MAX);
         assert!(!grain.is_empty());
         assert!(
             grain[0].abs() < 1e-3,
@@ -206,7 +206,7 @@ mod tests {
 
     #[test]
     fn hat_grain_is_filtered_noise_not_silence() {
-        let grain = hat().render_grain(48_000);
+        let grain = hat().render_grain(48_000, usize::MAX);
         assert!(!grain.is_empty());
         assert!(
             grain.iter().any(|&s| s.abs() > 0.01),
@@ -240,8 +240,8 @@ mod tests {
 
     #[test]
     fn rendering_the_same_voice_twice_is_byte_identical() {
-        let a = hat().render_grain(48_000);
-        let b = hat().render_grain(48_000);
+        let a = hat().render_grain(48_000, usize::MAX);
+        let b = hat().render_grain(48_000, usize::MAX);
         assert_eq!(a, b);
     }
 }
