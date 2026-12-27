@@ -7,7 +7,7 @@ use crate::encode::audio_analysis::analyze_scenario_audio;
 use crate::schema::{ResolvedScenario, Scene};
 use rustmotion_core::engine::renderer::{
     asset_cache, fetch_icon_svg, ffmpeg_available, icon_cache_dir, icon_cache_key,
-    video_frame_cache,
+    reject_remote_video_src, video_frame_cache, LOCAL_FILES_ONLY,
 };
 use rustmotion_core::traits::{Styled, Timed};
 
@@ -208,7 +208,7 @@ pub fn preextract_video_frames(scenes: &[Scene], fps: u32) {
                 .map(|s| (s * fps as f64).round() as u32)
                 .unwrap_or(0);
             let end_frame = end_at
-                .map(|e| (e * fps as f64).round() as u32)
+                .map(|e| ((e * fps as f64).round() as u32).min(scene_frames))
                 .unwrap_or(scene_frames);
 
             let mut times = Vec::new();
@@ -253,7 +253,13 @@ pub fn preextract_video_frames(scenes: &[Scene], fps: u32) {
                 return;
             }
 
+            if let Err(e) = reject_remote_video_src(&video.src) {
+                eprintln!("rustmotion: video frame preextraction: {e}");
+                return;
+            }
+
             let mut child = match std::process::Command::new("ffmpeg")
+                .args(LOCAL_FILES_ONLY)
                 .args([
                     "-ss",
                     &format!("{:.3}", min_time),

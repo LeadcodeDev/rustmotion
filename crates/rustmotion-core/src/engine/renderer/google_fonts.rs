@@ -46,6 +46,7 @@ pub fn resolve_google_font(
     weights: &[u16],
     cache_dir: &Path,
 ) -> Result<Vec<PathBuf>> {
+    refuse_unsafe_family(family)?;
     std::fs::create_dir_all(cache_dir).map_err(RustmotionError::Io)?;
 
     let slug = family_slug(family);
@@ -97,6 +98,20 @@ pub fn resolve_google_font(
     }
 
     Ok(paths)
+}
+
+fn refuse_unsafe_family(family: &str) -> Result<()> {
+    let is_family_name = family.chars().any(|c| c.is_ascii_alphanumeric())
+        && family
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_'));
+    if is_family_name {
+        return Ok(());
+    }
+    Err(RustmotionError::Generic(format!(
+        "Google Fonts: '{family}' is not a family name — it names a cache file and a URL, so only \
+         letters, digits, spaces, '-' and '_' are accepted"
+    )))
 }
 
 pub fn build_css2_url(family: &str, weights: &[u16]) -> String {
@@ -187,6 +202,37 @@ fn fetch_ttf(url: &str, dest: &Path, family: &str, weight: u16) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_family_that_leaves_the_cache_directory_or_edits_the_url_is_refused() {
+        let root = std::env::temp_dir().join(format!("rm_font_escape_{}", std::process::id()));
+        let cache_dir = root.join("fonts");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::write(root.join("outside-400.ttf"), b"x").unwrap();
+        for family in [
+            "../outside",
+            "a/b",
+            "Inter&text=x",
+            "Inter#",
+            "",
+            "..",
+            "a\\b",
+        ] {
+            let err = resolve_google_font(family, &[400], &cache_dir).unwrap_err();
+            assert!(
+                err.to_string().contains("not a family name"),
+                "{family}: {err}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn real_family_names_are_accepted() {
+        for family in ["Inter", "Press Start 2P", "M PLUS 1p", "Noto Sans JP"] {
+            assert!(refuse_unsafe_family(family).is_ok(), "{family}");
+        }
+    }
 
     #[test]
     fn url_single_weight() {
