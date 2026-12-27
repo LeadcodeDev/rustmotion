@@ -21,6 +21,7 @@ pub mod assets;
 pub mod cli;
 pub mod encode;
 pub mod include;
+pub mod limits;
 pub mod loader;
 
 #[cfg(feature = "studio")]

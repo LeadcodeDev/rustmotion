@@ -12,6 +12,7 @@ pub fn resolve_includes_and_synthesize_audio(
     let synth_config = scenario.audio.config().cloned();
 
     let mut resolved = include::resolve_includes(scenario, source)?;
+    crate::limits::check_resolved_limits(&resolved)?;
 
     if let Some(cfg) = synth_config {
         crate::encode::audio::synthesize_score_into_track(
