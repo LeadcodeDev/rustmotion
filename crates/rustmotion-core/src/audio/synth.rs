@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-
 use crate::schema::time::TimeCtx;
 
 use super::dsp;
@@ -7,8 +5,18 @@ use super::score::{Score, ScoreError};
 
 pub const SYNTH_SAMPLE_RATE: u32 = 48_000;
 
+const MAX_SYNTH_SECONDS: f64 = 1_800.0;
+
+const MAX_MIXED_SAMPLES: usize = 2_000_000_000;
+
 pub fn render(score: &Score, ctx: TimeCtx, duration_secs: f64) -> Result<Vec<f32>, ScoreError> {
     let duration_secs = duration_secs.max(0.0);
+    if duration_secs > MAX_SYNTH_SECONDS {
+        return Err(ScoreError::TooLong {
+            duration: duration_secs,
+            limit: MAX_SYNTH_SECONDS,
+        });
+    }
     let num_samples = (duration_secs * SYNTH_SAMPLE_RATE as f64).ceil() as usize;
     let mut mono = vec![0.0f32; num_samples];
 
@@ -17,33 +25,27 @@ pub fn render(score: &Score, ctx: TimeCtx, duration_secs: f64) -> Result<Vec<f32
     let mut voice_names: Vec<&String> = hits.keys().collect();
     voice_names.sort();
 
-    let mut grains: HashMap<&str, Vec<f32>> = HashMap::new();
-    for name in &voice_names {
-        if let Some(voice) = score.voices.get(*name) {
-            grains.insert(name.as_str(), voice.render_grain(SYNTH_SAMPLE_RATE));
-        }
-    }
-
-    for name in &voice_names {
-        let times = &hits[*name];
-        let Some(grain) = grains.get(name.as_str()) else {
+    let mut mixed_samples = 0usize;
+    for name in voice_names {
+        let Some(voice) = score.voices.get(name) else {
             continue;
         };
-        for &t in times {
-            if t < 0.0 {
+        let grain = voice.render_grain(SYNTH_SAMPLE_RATE, mono.len());
+        mixed_samples = mixed_samples.saturating_add(grain.len());
+        for &t in &hits[name] {
+            let start = (t.max(0.0) * SYNTH_SAMPLE_RATE as f64).round() as usize;
+            let Some(tail) = mono.get_mut(start..) else {
                 continue;
+            };
+            mixed_samples = mixed_samples.saturating_add(grain.len().min(tail.len()));
+            if mixed_samples > MAX_MIXED_SAMPLES {
+                return Err(ScoreError::TooDense {
+                    voice: name.clone(),
+                    limit: MAX_MIXED_SAMPLES,
+                });
             }
-            let start = (t * SYNTH_SAMPLE_RATE as f64).round() as i64;
-            for (i, &s) in grain.iter().enumerate() {
-                let idx = start + i as i64;
-                if idx < 0 {
-                    continue;
-                }
-                let idx = idx as usize;
-                if idx >= mono.len() {
-                    break;
-                }
-                mono[idx] += s;
+            for (mixed, &sample) in tail.iter_mut().zip(&grain) {
+                *mixed += sample;
             }
         }
     }
@@ -84,6 +86,7 @@ mod tests {
     use crate::audio::score::{CompressorConfig, MasterBus, ScoreEvent};
     use crate::audio::voices::{FilterKind, FilterSpec, FreqSpec, OscKind, Voice};
     use crate::schema::time::TimePoint;
+    use std::collections::HashMap;
 
     fn issue_example_score() -> Score {
         let mut voices = HashMap::new();
@@ -164,6 +167,59 @@ mod tests {
             beat_offset: 0.0,
             scene_start: 0.0,
         }
+    }
+
+    fn single_voice_score(voice: serde_json::Value, events: serde_json::Value) -> Score {
+        serde_json::from_value(serde_json::json!({ "voices": { "v": voice }, "score": events }))
+            .expect("score fixture")
+    }
+
+    #[test]
+    fn an_endless_hold_is_cut_at_the_end_of_the_scenario() {
+        let score = single_voice_score(
+            serde_json::json!({ "type": "sine", "freq": 440, "sustain": 1.0, "hold": 1.0e9 }),
+            serde_json::json!([{ "voice": "v", "at": 0.0 }]),
+        );
+        let stereo = render(&score, ctx(), 0.5).expect("renders");
+        assert_eq!(stereo.len(), SYNTH_SAMPLE_RATE as usize);
+        assert!(stereo[stereo.len() - 2_000..].iter().any(|s| s.abs() > 0.1));
+    }
+
+    #[test]
+    fn a_score_longer_than_the_synth_limit_is_refused_before_allocating() {
+        let score = single_voice_score(
+            serde_json::json!({ "type": "sine" }),
+            serde_json::json!([{ "voice": "v", "at": 0.0 }]),
+        );
+        let err = render(&score, ctx(), 1.0e6).unwrap_err();
+        assert!(matches!(err, ScoreError::TooLong { .. }), "{err}");
+    }
+
+    #[test]
+    fn dense_overlapping_hits_are_refused_by_voice() {
+        let score = single_voice_score(
+            serde_json::json!({ "type": "sine", "hold": 1.0e6 }),
+            serde_json::json!([{ "voice": "v", "every": 0.0005 }]),
+        );
+        let err = render(&score, ctx(), 20.0).unwrap_err();
+        assert!(
+            matches!(&err, ScoreError::TooDense { voice, .. } if voice == "v"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn hits_are_capped_across_events_not_only_per_event() {
+        let event = serde_json::json!({ "voice": "v", "every": 0.0002 });
+        let score = single_voice_score(
+            serde_json::json!({ "type": "sine" }),
+            serde_json::Value::Array(vec![event; 40]),
+        );
+        let err = render(&score, ctx(), 10.0).unwrap_err();
+        assert!(
+            matches!(err, ScoreError::TooManyHitsInTotal { .. }),
+            "{err}"
+        );
     }
 
     #[test]

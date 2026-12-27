@@ -12,9 +12,9 @@ use crate::schema::{
 
 const MAX_INCLUDE_DEPTH: u8 = 8;
 
-const MAX_REMOTE_INCLUDE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_INCLUDED_FILES: usize = 1_000;
 
-const ALLOW_REMOTE_INCLUDE_FLAG: &str = "--allow-remote-include";
+const MAX_REMOTE_INCLUDE_BYTES: u64 = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum RemoteIncludePolicy {
@@ -39,6 +39,7 @@ pub fn resolve_includes_with_policy(
 ) -> Result<ResolvedScenario> {
     let mut audio = scenario.audio.into_tracks();
     let mut included_paths = Vec::new();
+    let mut included_file_count = 0usize;
     let has_scenes = !scenario.scenes.is_empty();
     let has_composition = scenario.composition.is_some();
 
@@ -57,6 +58,7 @@ pub fn resolve_includes_with_policy(
                 0,
                 &mut audio,
                 &mut included_paths,
+                &mut included_file_count,
                 remote_policy,
             )?;
             for scene in &mut scenes {
@@ -84,6 +86,7 @@ pub fn resolve_includes_with_policy(
             0,
             &mut audio,
             &mut included_paths,
+            &mut included_file_count,
             remote_policy,
         )?;
         for scene in &mut scenes {
@@ -114,6 +117,7 @@ fn resolve_entries(
     depth: u8,
     audio: &mut Vec<crate::schema::AudioTrack>,
     included_paths: &mut Vec<PathBuf>,
+    included_file_count: &mut usize,
     remote_policy: RemoteIncludePolicy,
 ) -> Result<Vec<Scene>> {
     let mut result = Vec::new();
@@ -136,6 +140,7 @@ fn resolve_entries(
                     depth + 1,
                     audio,
                     included_paths,
+                    included_file_count,
                     remote_policy,
                 )?;
                 result.extend(scenes);
@@ -152,8 +157,17 @@ fn fetch_and_resolve(
     depth: u8,
     audio: &mut Vec<crate::schema::AudioTrack>,
     included_paths: &mut Vec<PathBuf>,
+    included_file_count: &mut usize,
     remote_policy: RemoteIncludePolicy,
 ) -> Result<Vec<Scene>> {
+    *included_file_count += 1;
+    if *included_file_count > MAX_INCLUDED_FILES {
+        return Err(RustmotionError::Generic(format!(
+            "include '{}' is include number {} in this scenario, past the cap of \
+             {MAX_INCLUDED_FILES} included files (all levels counted)",
+            directive.include, included_file_count
+        )));
+    }
     let is_remote =
         directive.include.starts_with("http://") || directive.include.starts_with("https://");
 
@@ -161,7 +175,7 @@ fn fetch_and_resolve(
         if remote_policy != RemoteIncludePolicy::Allow {
             return Err(RustmotionError::Generic(format!(
                 "include '{}' is a remote URL, but remote includes are disabled by default \
-                 (RM-46) — pass {ALLOW_REMOTE_INCLUDE_FLAG} to opt in",
+                 (RM-46) — download the file and include it by its local path",
                 directive.include
             )));
         }
@@ -184,19 +198,16 @@ fn fetch_and_resolve(
     let mut json_value: serde_json::Value =
         serde_json::from_str(&json_str).map_err(RustmotionError::from)?;
 
-    crate::variables::apply_variables(
+    let base_dir = match &child_source {
+        IncludeSource::File(path) => path.parent(),
+        IncludeSource::Inline => None,
+    };
+    crate::loader::resolve_document(
         &mut json_value,
         directive.config.as_ref(),
         &directive.include,
+        base_dir,
     )?;
-
-    if let IncludeSource::File(ref p) = child_source {
-        if let Some(dir) = p.parent() {
-            crate::assets::rebase_relative_paths(&mut json_value, dir);
-        }
-    }
-    crate::expand::expand_directives(&mut json_value, &directive.include)?;
-    crate::loader::fold_static_expressions(&mut json_value, &directive.include)?;
 
     let child_scenario: Scenario =
         serde_json::from_value(json_value).map_err(RustmotionError::from)?;
@@ -209,6 +220,7 @@ fn fetch_and_resolve(
         depth,
         audio,
         included_paths,
+        included_file_count,
         remote_policy,
     )?;
 
