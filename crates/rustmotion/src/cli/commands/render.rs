@@ -193,6 +193,13 @@ pub fn cmd_render(
                         t.finish("Done!");
                     }
                 } else {
+                    crate::cli::require_ffmpeg_for_options(
+                        codec_str,
+                        fmt,
+                        transparent,
+                        crf,
+                        quiet,
+                    )?;
                     if hardware_acceleration && !quiet {
                         eprintln!(
                             "Hardware acceleration requested but ffmpeg was not found on PATH \
