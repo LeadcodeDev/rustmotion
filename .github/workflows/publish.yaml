@@ -21,7 +21,9 @@ jobs:
         # n'apparaît donc qu'au job de test. C'est ce qui a cassé le premier CI du
         # chantier gpui (#306) : `-lxkbcommon-x11` introuvable, clippy vert.
         # asound: required by cpal, which rodio pulls in for preview audio
-        run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev libfreetype6-dev libxkbcommon-x11-dev libwayland-dev libxcb-cursor-dev libasound2-dev
+        # fonts-dejavu-core: font *files*, not just the libraries. A bare runner has none,
+        # and usvg silently drops an <svg>'s <text> when no face resolves.
+        run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev libfreetype6-dev libxkbcommon-x11-dev libwayland-dev libxcb-cursor-dev libasound2-dev fonts-dejavu-core
 
       - name: Install the pinned toolchain
         run: rustup toolchain install
@@ -42,7 +44,7 @@ jobs:
           fi
 
       - name: Run tests
-        run: cargo test --workspace
+        run: cargo test --workspace --features rustmotion/studio
 
       # Repetition deliberee : l'etape suivante empaquette et verifie deja tout
       # avant de televerser, donc ce dry-run recompile les quatre crates une
